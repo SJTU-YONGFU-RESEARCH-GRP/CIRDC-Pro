@@ -2,306 +2,264 @@
 
 [English](README.md) | [简体中文](README_CN.md)
 
-CIRDC-Pro 将 IEEE 科研元数据采集与论文检索网站整合在一个项目中：后端维护期刊、
-会议目录、论文基础信息、摘要和分类关键词，网站提供面向读者的检索阅读界面，以及
-独立的管理员界面。
+**CIRDC-Pro** 是一个现代化的自托管多源科研文献平台，将 **IEEE Xplore**、**arXiv** 与 **CNKI 硕博论文** 整合在同一套检索、阅读、引用与 **AI Agent（MCP + Skill）** 工作空间中；底层配套持久化元数据采集与搜索索引引擎，全部在单个 Git 仓库内统一演进。
 
-元数据后端、网站 API 与前端在**同一个 Git 仓库**中开发；元数据维护包和网站包
-使用各自的 Python 环境。
+---
 
-## 项目功能
+## 界面预览
 
-| 模块 | 能力 |
+<table>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="website/docs/assets/screenshot-search.png" alt="CIRDC-Pro 多源统一检索界面" width="100%"/>
+      <br/>
+      <sub><strong>多源统一检索</strong> — 同框检索 IEEE、arXiv 与 CNKI 硕博论文，支持预设刊会分级筛选、等价拼写扩展与批量引用／文献打包。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="website/docs/assets/screenshot-reader.png" alt="论文详情与阅读资源状态" width="100%"/>
+      <br/>
+      <sub><strong>论文详情与多路径阅读资源</strong> — KaTeX 数学公式渲染、版本切换、HTML／原件／TeX 缓存状态与增强阅读器。</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="website/docs/assets/screenshot-ai.png" alt="AI 接入与 Skill 安装引导" width="100%"/>
+      <br/>
+      <sub><strong>原生 AI 接入（<code>/developers/ai</code>）</strong> — 一键复制 <code>cirdc-research</code> Skill 绑定或本机部署提示词，同时提供站点托管的 Streamable HTTP MCP。</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 核心能力
+
+| 模块 | 能力亮点 |
 | --- | --- |
-| 元数据后端 | 发现出版物目录、更新基础文献信息、补查摘要与关键词、复查 Early Access、恢复持久任务、原子发布 JSON |
-| 论文检索网站 | 检索标题、作者、关键词和摘要，按 DOI／论文编号查找，按年份、出版物与刊会系列筛选，按作者身份浏览 |
-| 文献整理 | 查看论文详情，导出 BibTeX、IEEE、GB/T 7714 引用，选择已加载结果并批量导出引用 |
-| 管理界面 | 账户管理、任务操作与日志、搜索索引状态、预检，以及可选资源插件的配置 |
-| 阅读与显示 | 中英文切换、外观主题、响应式布局、标题数学公式渲染 |
-| 可选文献资源 | 显式配置的资源插件可提供缓存正文阅读、本地文献链接及批量打包；实际能力取决于已安装插件及其数据源 |
+| **多源统一检索** | 同时或分库检索 **IEEE**、**arXiv** 与 **CNKI 硕博论文**；支持 DOI、论文编号、arXiv ID 与学位论文标识精确直达；内置精选刊会系列、arXiv 学科分类导览、CNKI 中图分类号／学位／培养单位筛选、正文段落检索（`field=body`）及可选的 IEEE 结果降权分层。 |
+| **跨源互链与文献详情** | 保留顺序的作者身份链接、分类关键词、完整摘要、**IEEE ↔ arXiv 跨源版本互链**、参考文献、论文被引、专利被引（跳转 Google Patents）与馆内被引面板。 |
+| **现代化阅读体验** | 桌面端与移动端自适应布局、中英文界面、六套外观主题与跟随系统、KaTeX 公式渲染、章节目录导航、矢量文档阅读，以及升级版插图查看器（缩放、旋转、深浅背景切换与格式化下载）。 |
+| **账户、收藏与引用导出** | 自助注册与登录、跨设备阅读偏好同步、个人收藏夹、单篇或批量引用导出（**BibTeX**、**IEEE**、**GB/T 7714**）及经可用性校验的收藏文献批量 ZIP 打包。 |
+| **原生 AI Agent 与 MCP 层** | 公开 `/api/agent/v1` OpenAPI 接口、与读者端同进程托管的 **Streamable HTTP MCP**（`/api/agent/v1/mcp`，零本地适配器）、在线 **`cirdc-research` Skill（v1.5.0）**、持久化按需补齐回执与版本锁定的 Markdown／插图／原件读取。 |
+| **可选阅读资源插件协议** | 通过显式启用的 `cirdc.web_resources` 插件接口接入缓存正文、插图资产、本地文献原件与按需补齐（`POST ensure`），与公开元数据代码库清晰解耦。 |
+| **元数据维护与索引引擎** | 支持断点续跑的 IEEE 目录／元数据／摘要补全 CLI 与 stdio MCP（`src/cirdc/`）、基于导出文件的 CNKI 硕博分片入库引擎（`cirdc.cnki`）、MySQL/MariaDB 严格表结构校验、原子 JSON 快照，以及基于 WAL 与提交代次的 SQLite FTS5 搜索索引。 |
+| **本机回环管理工作台** | 读者端与管理端路由和会话完全隔离，管理端仅监听 `127.0.0.1`，提供账户审计、任务与索引监控、日志与预检、CNKI 收件箱与分片台账、只读多节点协调器看板及可选资源插件配置。 |
 
-作者资料库是可选功能，仅在明确指定单个作者时采集；浏览作者身份不会触发资料抓取。
-文献正文和文件资源由独立资源能力提供。
+> 作者资料库为可选能力，仅在显式触发单个作者操作时获取；日常浏览作者身份不会触发远端抓取。文献正文与文件资源插件与公开源码仓保持解耦。
 
-## 从源码安装研究 Skill
+---
 
-仓库自带 `cirdc-research`，提供论文检索、正文阅读、原始文献获取和资源请求续查流程。
-开发者可以直接从源码安装到 Codex 或 Claude Code；只需要 Python 3.10+，站点配置在安装阶段完成：
+## 系统整体架构
+
+<p align="center">
+  <img src="website/docs/assets/architecture_cn.svg" alt="CIRDC-Pro 系统整体架构" width="100%"/>
+</p>
+
+MySQL/MariaDB 保存权威元数据、持久化任务与绑定 UUID 的表结构身份；JSON 快照保留兼容的 `publicationInfo/` 与 `articleInfo/` 目录结构。网站通过独立的增量索引器将可检索元数据及可选正文段落投影至本地 SQLite FTS5（采用 WAL 模式与提交代次原子切换），论文详情页则直接读取权威元数据。
+
+### 仓库目录职责
+
+| 路径 | 职责 |
+| --- | --- |
+| [src/cirdc/](src/cirdc/) | 长期维护的 Python 元数据引擎（IEEE + CNKI）、CLI 与 stdio MCP |
+| [website/src/cirdc/web/](website/src/cirdc/web/) | Starlette/Uvicorn 网站 API、认证与账户、FTS5 索引器与站点托管 MCP |
+| [website/web/](website/web/) | React + TypeScript + Vite 前端（KaTeX 公式、插图查看器、响应式界面） |
+| [database/](database/) | 空库建表语句（[schema.sql](database/schema.sql)）与表结构说明 |
+| [tools/](tools/) | 统一命令行入口：`setup.sh`、`cirdc`、`cnki`、`web`、`install-skill`、`check_release.py` |
+| [docs/](docs/) 与 [website/docs/](website/docs/) | 中英文用户指南与技术参考文档 |
+| [tests/](tests/) / [website/tests/](website/tests/) / [website/web/tests/](website/web/tests/) | 元数据后端、网站 API 与前端行为测试集 |
+
+> **Python 环境隔离**：根目录维护包与网站包分发名均为 `cirdc-pro`、导入名均为 `cirdc`，必须分环境安装：元数据维护使用 `.venv`，网站开发使用 `website/.venv-dev`。
+
+---
+
+## 科研阅读与 AI 智能体双轨工作流
+
+<p align="center">
+  <img src="website/docs/assets/workflow_cn.svg" alt="CIRDC-Pro 科研阅读与 AI 智能体双轨工作流" width="100%"/>
+</p>
+
+---
+
+## AI Agent 与研究 Skill 接入
+
+仓库内置 **`cirdc-research`** Skill（`website/.agents/skills/cirdc-research/`），支持跨 IEEE、arXiv、CNKI 检索文献、按版本锁定分页读取正文 Markdown、获取插图与原始文献，以及续查按需补齐任务。
+
+### 从源码安装本地原生 Skill
+
+在 AI 工具发现技能的电脑上执行（需 Python 3.10+）：
 
 ```sh
 sh tools/install-skill --agent codex
 sh tools/install-skill --agent claude-code
-# 或一次安装两个工具的发现入口：
+# 或一次同时链接到 Codex 与 Claude Code：
 sh tools/install-skill --agent all
 ```
 
-命令自动定位 `website/.agents/skills/cirdc-research/`，向 Codex 的
-`~/.agents/skills/cirdc-research` 或 Claude Code 的
-`~/.claude/skills/cirdc-research` 建立软链接。两个工具读取同一份源码；源码更新后
-通过链接生效，因此需保留该 checkout 的路径。在其他目录也可运行
-`sh /path/to/CIRDC-Pro/tools/install-skill --agent all`。
+- 自动创建指向仓库源码的软链接（`~/.agents/skills/cirdc-research` 与 `~/.claude/skills/cirdc-research`）。
+- 首次终端安装会引导选择目标站点（默认 `http://127.0.0.1:18088`），校验研究 API 后保存至 `~/.config/cirdc/research.json`。
+- 远程站点或脚本安装：`sh tools/install-skill --agent all --base-url https://papers.example.org`
+- 更换站点：`sh tools/install-skill --configure` · 离线安装：附加 `--skip-check` · 卸载链接：附加 `--uninstall`。
+- 安装后在 Codex 新会话中使用 `$cirdc-research`；在 Claude Code 中运行 `/reload-skills` 后使用 `/cirdc-research`。
 
-首次在终端安装时选择站点，默认 `http://127.0.0.1:18088`；远程站点或脚本安装可附加
-`--base-url https://papers.example.org`。安装程序检查研究 API，并将地址保存到
-`~/.config/cirdc/research.json`，使用 Skill 时不再询问 URL；后续更新复用已保存配置。
-更换地址运行 `sh tools/install-skill --configure`；有意离线安装时显式指定地址并加 `--skip-check`。
-Codex 新会话使用
-`$cirdc-research`；Claude Code 运行 `/reload-skills` 后使用 `/cirdc-research`。
-在同一安装命令后加 `--uninstall`，只移除其对应的软链接。
+### 站点托管 MCP 与在线 Skill
 
-安装命令应在 AI 工具发现技能的电脑上执行。若源码仅通过 SSH 位于另一台服务器，
-可将自包含的 Skill 目录复制到该电脑后安装，具体命令见
-[源码及 SSH 安装说明](website/.agents/skills/cirdc-research/references/api.md#install-from-source-or-an-ssh-checkout)。
-数据库管理继续使用仓库内独立的 `cirdc-maintenance` 流程。
+读者端启动后，同进程、同端口直接对外提供以下 AI 接入入口，无需额外部署守护进程或本地适配器：
 
-## 整体架构与源码
+- **AI 接入引导页**：`/developers/ai`（以及 `/llms.txt`）
+- **Streamable HTTP MCP**：`/api/agent/v1/mcp`
+- **在线 Skill 说明**：`/api/agent/v1/skills/cirdc-research/SKILL.md`
+- **OpenAPI 契约**：`/api/agent/v1/openapi.json`
 
-```mermaid
-flowchart LR
-    IEEE["IEEE Xplore"] --> Maintenance["元数据 CLI / MCP"]
-    Maintenance --> SQL[("MySQL / MariaDB")]
-    Maintenance --> JSON["JSON 快照"]
-    SQL --> Indexer["搜索索引器"]
-    Indexer --> Search[("SQLite FTS5")]
-    SQL --> API["网站 API"]
-    Search --> API
-    API --> Browser["React 读者端 / 管理端"]
-```
+详见 [研究 Agent API 与站点 MCP 指南](website/docs/agent-api_CN.md)（[English](website/docs/agent-api.md)）及[源码与 SSH 环境安装说明](website/.agents/skills/cirdc-research/references/api.md#install-from-source-or-an-ssh-checkout)。
 
-MySQL/MariaDB 保存元数据和持久任务；JSON 保留兼容的 `publicationInfo/`、
-`articleInfo/` 目录。网站维护可恢复的 SQLite 搜索投影，论文详情直接读取元数据
-数据库。搜索索引进度与元数据维护进度分别记录。
+---
 
-| 路径 | 职责 |
-| --- | --- |
-| [src/cirdc/](src/cirdc/) | 长期维护的 Python 元数据引擎、CLI 与 stdio MCP |
-| [website/src/cirdc/web/](website/src/cirdc/web/) | Starlette/Uvicorn API、认证、账户与搜索索引 |
-| [website/web/](website/web/) | React + TypeScript + Vite 前端，使用 KaTeX 渲染公式 |
-| [database/](database/) | 空库结构及数据库契约 |
-| [tools/](tools/) | 元数据安装／命令行入口，以及网站统一开发命令 |
-| [tests/](tests/)／[website/tests/](website/tests/) | 元数据后端与网站 Python 测试 |
-| [website/web/tests/](website/web/tests/) | 前端行为测试 |
+## 快速开始：网站读者端与管理端
 
-两套 Python 分发包均名为 `cirdc-pro`，导入名均为 `cirdc`，因此必须**分环境安装**：
-元数据维护使用 `.venv`，网站开发使用 `website/.venv-dev`。
-网站包保留现有管理功能所依赖的兼容模块，长期采集使用根目录引擎。
-
-## 获取源码
-
-macOS、Linux 需要 Git；使用 SSH 存储时还需要 OpenSSH：
+克隆仓库（需要 Git、Python 3.12、`uv`、Node.js 22.12+、npm 及可用的 MySQL/MariaDB 数据库）：
 
 ```sh
 git clone https://github.com/NicolasV15/CIRDC-Pro.git
 cd CIRDC-Pro
 ```
 
-公开仓库仅包含源码和文档，数据集单独配置，历史采集快照不进入公开源码目录。元数据安装脚本使用 Python 3.12，
-必要时可引导安装 uv。网站开发需要 `uv`、Node.js 22.12+ 和 npm，其 Python 环境同样
-使用 Python 3.12。维护元数据或构建搜索索引时，需要可用的 MySQL/MariaDB 目标库。
+### 1. 安装依赖并构建前端与网站包
 
-## 元数据后端
+```sh
+sh tools/web setup
+sh tools/web build
+uv pip install --python website/.venv-dev/bin/python --reinstall-package cirdc-pro --no-deps ./website
+```
 
-### 安装与选择目标
+### 2. 配置私有数据库文件与本地状态目录
 
-在仓库根目录执行：
+参考 [website/config.example.json](website/config.example.json) 在 Git 工作区外创建私有配置，填入网站主机可访问的 MySQL/MariaDB 地址，并指定本地状态目录：
+
+```sh
+export CIRDC_CONFIG=/path/to/private/reader.json
+export CIRDC_WEB_STATE="$HOME/.local/state/cirdc-web-dev"
+```
+
+### 3. 初始化账户、构建索引并启动服务
+
+全新状态目录需先初始化管理员账户并启动搜索索引器（分角色数据库权限配置见[网站指南](website/README_CN.md)）：
+
+```sh
+website/.venv-dev/bin/python -m cirdc.cli web init-users --username admin
+CIRDC_CONFIG=/path/to/private/setup.json website/.venv-dev/bin/python -m cirdc.cli web init-index
+CIRDC_CONFIG=/path/to/private/indexer.json website/.venv-dev/bin/python -m cirdc.cli web index
+```
+
+分别启动读者端与仅监听本机回环的管理端：
+
+```sh
+sh tools/web serve --interface reader --host 127.0.0.1 --port 18090
+sh tools/web serve --interface admin --host 127.0.0.1 --port 18091
+```
+
+访问 `http://127.0.0.1:18090/` 打开读者端，`http://127.0.0.1:18091/admin/` 打开管理台。设置 `CIRDC_WEB_READER_AUTH=public` 可开启匿名只读浏览，管理端始终保持强制登录与 CSRF 校验。
+
+---
+
+## 元数据维护引擎
+
+### IEEE 元数据后端（`tools/cirdc`）
+
+在根目录独立环境 `.venv` 中安装：
 
 ```sh
 sh tools/setup.sh
 sh tools/cirdc --help
 ```
 
-安装脚本将常规包安装到 `.venv`；拉取或修改后端源码后重新运行以刷新包。
-长期采集使用独立固定环境；正在运行的 worker 保留原环境、任务身份与检查点。
-
-使用已有本机数据库和应用账户：
+配置本机数据库或通过 SSH 别名连接已有共享库（配置均保存在 Git 之外，模板见 [config.example.json](config.example.json) 与 [config.ssh.example.json](config.ssh.example.json)）：
 
 ```sh
+# 本机数据库配置
 sh tools/cirdc config-init --output ~/.config/cirdc/targets/local.json
 sh tools/cirdc --config ~/.config/cirdc/targets/local.json db-check --json
 sh tools/cirdc --config ~/.config/cirdc/targets/local.json target-select --project "$PWD" --json
-```
 
-通过自己的 SSH 别名使用已有共享库：
-
-```sh
-sh tools/cirdc target-init --ssh YOUR_SSH_ALIAS \
-  --remote-config '~/.config/cirdc/config.json' \
-  --output ~/.config/cirdc/targets/shared.json --workers 4 --json
+# 或通过 SSH 别名接入共享库
+sh tools/cirdc target-init --ssh YOUR_SSH_ALIAS --remote-config '~/.config/cirdc/config.json' --output ~/.config/cirdc/targets/shared.json --workers 4 --json
 sh tools/cirdc --config ~/.config/cirdc/targets/shared.json db-check --json
 sh tools/cirdc --config ~/.config/cirdc/targets/shared.json target-select --project "$PWD" --json
 ```
 
-`target-init` 导入私有配置，不覆盖已有文件。`target-select` 只将配置路径写入被忽略的
-`.cirdc/active-target`，供根目录 CLI 和项目 MCP 使用；`--config` 或 `CIRDC_CONFIG`
-可显式选择其他配置。模板见 [config.example.json](config.example.json)、
-[config.ssh.example.json](config.ssh.example.json)，实际配置保存在 Git 工作区外。
+> IEEE HTTP 请求始终在启动 worker 的电脑上发出；SSH 仅负责数据库转发与远端 JSON 存储，不会改变网络路由。
 
-IEEE 请求由启动 worker 的电脑发出。SSH 提供数据库转发和远端 JSON 存储，
-不会把抓取移动到存储服务器，也不会更改网络路由。
+#### 空库示例与严格识别
 
-### 空库示例与严格识别
+[database/schema.sql](database/schema.sql) 提供 10 张空表结构。可使用 `.venv/bin/python tools/bootstrap_mysql.py --output ~/.config/cirdc/targets/new-local.json --data-root "$HOME/.local/share/cirdc/collection"` 创建隔离测试/本地库，或手动建库后执行 `db-check` 与 `db-init`。校验覆盖字段、默认值、索引、InnoDB/utf8mb4、迁移版本、应用身份与绑定 UUID；旧版 v2/v3 结构需显式执行 `db-init --adopt`。详见[数据库表结构指南](database/README_CN.md)（[English](database/README.md)）。
 
-[database/schema.sql](database/schema.sql) 提供十张表的空结构。
-已有 MySQL/MariaDB 服务时，管理员可以创建全新的独立数据库和应用账户：
-
-```sh
-.venv/bin/python tools/bootstrap_mysql.py \
-  --output ~/.config/cirdc/targets/new-local.json \
-  --data-root "$HOME/.local/share/cirdc/collection"
-```
-
-也可自行配置空库和账户，填写私有配置后显式初始化：
-
-```sh
-sh tools/cirdc --config /path/to/private/profile.json db-check --json
-sh tools/cirdc --config /path/to/private/profile.json db-init --json
-```
-
-校验覆盖字段、默认值、索引、InnoDB/utf8mb4、迁移记录、应用身份及绑定的数据库 UUID。
-兼容目标可直接使用；已识别的旧版 2/3 结构需显式执行 `db-init --adopt`；
-不兼容结构或其他应用的数据库会被拒绝。普通更新不会修复任意现存表。
-详见[表结构说明](database/README.md)和
-[机器可读契约](src/cirdc/schema_contract.json)。
-
-### 更新与恢复
-
-选定并验证目标后：
+#### 维护阶段与断点恢复
 
 ```sh
 sh tools/cirdc doctor --json
 sh tools/cirdc plan --publication PUBLICATION_ID --year YEAR --stage enrich --json
-sh tools/cirdc update --publication PUBLICATION_ID --year YEAR --stage enrich \
-  --skip-import --skip-catalog --workers 4 --json
+sh tools/cirdc update --publication PUBLICATION_ID --year YEAR --stage enrich --skip-import --skip-catalog --workers 4 --json
 sh tools/cirdc status RUN_ID --json
 sh tools/cirdc resume RUN_ID --workers 4 --json
 sh tools/cirdc retry RUN_ID --workers 4 --json
 sh tools/cirdc paper ARTICLE_NUMBER --json
 ```
 
-将大写占位符替换为目标编号和年份。已有 JSON 尚需导入时，省略 `--skip-import`。
-
-| 阶段 | 工作 |
+| 阶段 | 职责 |
 | --- | --- |
-| `catalog` | 发现期刊／会议系列并归并出版物目录 |
-| `metadata` | 更新论文基础字段，复查指定范围内的 Early Access |
-| `enrich` | 读取论文页面，补查摘要和分类关键词 |
-| `all` | 组合执行维护阶段 |
+| `catalog` | 发现期刊／会议系列并归并出版物目录（全新空库需优先执行） |
+| `metadata` | 更新基础文献字段，复查指定范围内的 Early Access 记录 |
+| `enrich` | 补查缺失的摘要与分类关键词 |
+| `all` | 按序执行全部维护阶段 |
 
-全新空集合应先执行 `sh tools/cirdc update --stage catalog --json`，
-跟踪该目录任务，再按出版物指定更新范围。默认范围覆盖全部已索引期刊和会议系列；
-可用 `--publication`、`--year`、`--max-tasks` 限定范围及预算，
-`plan` 只预览计划，不启动 worker。
+参考文献、论文被引与专利被引以可选扩展形式运行，仅响应显式编号或读者按需触发，不引入周期性全库扫描：[参考文献扩展](docs/REFERENCES.md)、[论文被引扩展](docs/CITATIONS.md)、[专利被引扩展](docs/PATENT_CITATIONS.md)。引用关系分析通过 `sh tools/cirdc analyze` 显式调用。
 
-更新返回持久化任务编号，worker 在启动电脑的后台运行。每个 HTTP 线程使用独立
-会话，线程间共用至少一秒的请求启动间隔。协调器负责数据库写入与原子 JSON 发布，
-锁、检查点和导出确认支持中断接续。
+### CNKI 硕博论文引擎（`tools/cnki`）
 
-论文编号作为稳定身份，作者顺序和关键词分类保持不变。来源确认无数据、未来年份
-待复查、待办、访问受限和失败分别统计；分页不完整或访问挑战不能当作空结果成功。
-字段来源见[维护阶段说明](docs/METADATA_STAGES.md)，任务边界见
-[维护生命周期](docs/MAINTENANCE_LIFECYCLE.md)。
-引用、参考文献和引用树仅通过 `sh tools/cirdc analyze` 显式调用。
-参考文献持久化与网页按需获取使用独立的 `references` 扩展，见[接口与运行说明](docs/REFERENCES.md)。
-它只接收明确的论文编号，不执行目录扫描或周期性全库补全。
-另有独立的 [Citations 被引论文扩展](docs/CITATIONS.md)，覆盖 IEEE 与其他出版社两组，
-按阅读需求补缺并更新过期缓存；两项分别检测官网存在性与空原因，不新增批量扫描。
-另可启用[专利被引扩展](docs/PATENT_CITATIONS.md)，独立计数、保存快照并按访问七天复查，
-专利编号跳转 Google Patents，不改变论文被引总数。
+独立的 `cirdc.cnki` 模块支持博士（`CDFD`）与硕士（`CMFD`）论文元数据管理，基于导出文件入库（RefWorks、EndNote、NoteFirst XML、RIS、CSV/TSV、JSONL），内置分片覆盖台账、集成电路核心分片预设、四级身份去重与正文段落检索，不绕过任何验证码或反爬校验。详见 [CNKI 硕博元数据维护指南](docs/CNKI_CN.md)（[English](docs/CNKI.md)）。
 
-## 网站前端与 API
+---
 
-读者端提供元数据检索、刊会／年份筛选、精确作者身份与论文详情；引用可逐篇或按选择
-结果复制、下载。配置资源插件后，可增加正文导航与本地文献文件访问。
-读者端与管理端使用各自的路由和会话，管理端仅允许监听本机回环地址。
+## 开发、测试与发布脱敏检查
 
-在仓库根目录安装并构建：
-
-```sh
-sh tools/web setup
-sh tools/web build
-uv pip install --python website/.venv-dev/bin/python \
-  --reinstall-package cirdc-pro --no-deps ./website
-```
-
-最后一条命令刷新常规开发安装包，使其包含已构建的前端资源。
-
-以 [website/config.example.json](website/config.example.json) 为模板创建私有网站配置，
-填写网站主机能够连接的 MySQL 地址，以及该主机可访问的数据路径。
-网站使用自己的配置加载器，根目录 CLI 的 SSH 目标选择不会自动配置网站连接。
-
-网站私有状态已初始化时，可启动本机开发读者端：
-
-```sh
-export CIRDC_CONFIG=/path/to/private/website.json
-export CIRDC_WEB_STATE="$HOME/.local/state/cirdc-web-dev"
-sh tools/web serve --interface reader --host 127.0.0.1 --port 18090
-```
-
-打开[本机读者页面](http://127.0.0.1:18090/)。全新的状态目录还需初始化账户并构建
-搜索索引；索引器单独运行，持续同步元数据变更。
-账户初始化、索引、管理员启动、访问模式与部署见[网站指南](website/README_CN.md)。
-根目录构建只打包元数据引擎，`sh tools/web build` 生成网站 wheel、源码包及前端资源。
-
-## 开发与验证
-
-| 模块 | 测试 | 构建 |
+| 模块 | 测试命令 | 构建命令 |
 | --- | --- | --- |
 | 元数据后端 | `.venv/bin/python -m pytest` | `.venv/bin/python -m build` |
 | 网站 API 与前端 | `sh tools/web test` | `sh tools/web build` |
 
-数据库集成检查使用已验证的独立测试配置：
+对外发布前，请在独立测试库运行集成测试，并执行双包脱敏检查：
 
 ```sh
-CIRDC_INTEGRATION=1 CIRDC_CONFIG=/path/to/private/test-profile.json \
-  .venv/bin/python -m pytest
-(cd website && CIRDC_INTEGRATION=1 CIRDC_CONFIG=/path/to/private/website-test-profile.json \
-  .venv-dev/bin/python -m pytest)
-.venv/bin/python tools/check_release.py --component all --private-profile /path/to/private/profile.json
+CIRDC_INTEGRATION=1 CIRDC_CONFIG=/path/to/private/test-profile.json .venv/bin/python -m pytest
+(cd website && CIRDC_INTEGRATION=1 CIRDC_CONFIG=/path/to/private/website-test-profile.json .venv-dev/bin/python -m pytest)
+.venv/bin/python tools/check_release.py --component all --private-profile /path/to/private/profile.json --private-values-file /path/to/private/release-values.json
 ```
 
-两套 Python 测试分别在各自包目录运行。集成测试使用连接内临时表和隔离的锁、路径。
-发布检查核对元数据源码及安装包中的部署信息泄漏与空库模板一致性；
-网站安装包单独检查。
+所有真实主机地址、IP、SSH 别名、数据目录、账户名单与凭据均必须保存在 Git 之外的私有配置中。
 
-## Agent 与文档导航
+---
 
-在其他项目中使用站点的论文与阅读资源，请使用网站的
-[研究 Agent API 与 Skill](website/docs/agent-api.md)。下方维护入口负责元数据管理。
-网站运行后直接提供 HTTP、站点 MCP 和在线调用说明，调用者无需下载压缩包或安装本地适配器。
+## 文档导航
 
-根目录 CLI 和项目 stdio MCP 使用同一元数据引擎与私有目标。
-Agent 入口为 [AGENTS.md](AGENTS.md) 和
-[cirdc-maintenance Skill](.agents/skills/cirdc-maintenance/SKILL.md)，
-[CLAUDE.md](CLAUDE.md) 接入同一流程。
-项目 MCP 配置位于 `.mcp.json`、`.codex/config.toml`；
-`tools/codex.sh`、`tools/claude.sh` 在项目上下文中启动客户端。
+| 主题 | 简体中文 | English |
+| --- | --- | --- |
+| 网站安装、索引与发布 | [website/README_CN.md](website/README_CN.md) | [website/README.md](website/README.md) |
+| 网站架构、权限控制与回滚 | [website/docs/web_CN.md](website/docs/web_CN.md) | [website/docs/web.md](website/docs/web.md) |
+| AI Agent API、站点 MCP 与 Skill | [website/docs/agent-api_CN.md](website/docs/agent-api_CN.md) | [website/docs/agent-api.md](website/docs/agent-api.md) |
+| arXiv 多路径阅读与排版 | [website/docs/arxiv-reading_CN.md](website/docs/arxiv-reading_CN.md) | [website/docs/arxiv-reading.md](website/docs/arxiv-reading.md) |
+| CNKI 阅读、矢量文档与正文检索 | [website/docs/cnki-reading_CN.md](website/docs/cnki-reading_CN.md) | [website/docs/cnki-reading.md](website/docs/cnki-reading.md) |
+| 显式单作者资料库 | [website/docs/authors_CN.md](website/docs/authors_CN.md) | [website/docs/authors.md](website/docs/authors.md) |
+| 空库结构与表契约 | [database/README_CN.md](database/README_CN.md) | [database/README.md](database/README.md) |
+| CNKI 硕博元数据维护 | [docs/CNKI_CN.md](docs/CNKI_CN.md) | [docs/CNKI.md](docs/CNKI.md) |
+| 开发与运行流程边界 | — | [docs/LOCAL_REMOTE_WORKFLOW.md](docs/LOCAL_REMOTE_WORKFLOW.md) |
+| 维护生命周期与字段阶段 | — | [docs/MAINTENANCE_LIFECYCLE.md](docs/MAINTENANCE_LIFECYCLE.md) · [docs/METADATA_STAGES.md](docs/METADATA_STAGES.md) |
+| 参考文献、论文被引与专利被引扩展 | — | [docs/REFERENCES.md](docs/REFERENCES.md) · [docs/CITATIONS.md](docs/CITATIONS.md) · [docs/PATENT_CITATIONS.md](docs/PATENT_CITATIONS.md) |
+| 数据库分角色权限与 IEEE 作者接口 | — | [website/docs/database-access.md](website/docs/database-access.md) · [website/docs/ieee-author-api.md](website/docs/ieee-author-api.md) |
 
-| 文档 | 内容 |
-| --- | --- |
-| [开发与运行流程](docs/LOCAL_REMOTE_WORKFLOW.md) | 独立环境、固定运行包、存储与部署边界 |
-| [维护生命周期](docs/MAINTENANCE_LIFECYCLE.md) | 长期维护与历史修复的职责 |
-| [元数据阶段](docs/METADATA_STAGES.md) | 字段来源与 Early Access 行为 |
-| [网站指南](website/README_CN.md) | 前端／API 安装、索引、账户和构建 |
-| [网站行为与部署](website/docs/web.md) | 检索一致性、访问控制、资源接入及发布回滚 |
-| [作者资料库](website/docs/authors.md) | 显式单作者操作与可迁移记录 |
+仓库维护 Agent 入口见 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md) 与 [.agents/skills/cirdc-maintenance/SKILL.md](.agents/skills/cirdc-maintenance/SKILL.md)（MCP 配置位于 `.mcp.json` / `.codex/config.toml`）。
 
-凭据、部署地址、账户状态、索引与检查点保存在 Git 之外，
-各机器的运行位置由私有配置维护。
+---
 
-## 公开源码与服务器私有配置
+## 许可与致谢
 
-公开源码及两套安装包仅使用通用配置示例。真实主机、地址、SSH 别名、数据路径、
-引导账户名单和凭据保留在服务器私有配置中，通过被忽略的机器上下文入口定位；
-发布源码不会替换这些配置或重启服务。
-
-发布前构建两套包，再统一检查：
-`python tools/check_release.py --component all --private-profile /path/to/private/profile.json --private-values-file /path/to/private/release-values.json`。
-私有脱敏文件可以是 JSON 字符串列表，或包含 `values` 列表的对象；
-实际节点名和别名放在其中，不进入公开仓库。
-
-## 来源与许可
-
-本项目沿用 Comprehensive IEEE Research Data Collections（CIRDC）。
-保留 [CC BY 4.0 许可](LICENSE)与上游署名：Y. Zhang、Y. Li、S. Makonin、R. Kumar，
-*Descriptor: Comprehensive IEEE Research Data Collections (CIRDC)*，
-IEEE Data Descriptions，vol. 1，pp. 80–86，2024，article 10716731。
+本项目采用 [CC BY 4.0 许可](LICENSE)。IEEE 元数据基础表结构脉络源自开源 CIRDC 数据集描述工作（Y. Zhang, Y. Li, S. Makonin, R. Kumar, *IEEE Data Descriptions*, vol. 1, pp. 80–86, 2024, article 10716731）。

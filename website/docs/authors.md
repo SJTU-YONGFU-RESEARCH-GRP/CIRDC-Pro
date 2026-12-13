@@ -1,4 +1,6 @@
-# Single-author profiles / 单作者资料
+# Single-author profiles
+
+[English](authors.md) | [简体中文](authors_CN.md) | [Website Guide](../README.md)
 
 The optional `authors` table lives beside `papers` in the configured database.
 It is empty after initialization. Page visits and GET requests never initiate profile retrieval. Explicit public

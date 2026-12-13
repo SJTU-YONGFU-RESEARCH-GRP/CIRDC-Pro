@@ -1,5 +1,7 @@
 # Research agents and application integration
 
+[English](agent-api.md) | [简体中文](agent-api_CN.md) | [Website Guide](../README.md)
+
 The running reader directly serves an unauthenticated `/api/agent/v1` API,
 Streamable HTTP MCP at `/api/agent/v1/mcp`, `/developers/ai`, `/llms.txt`, and the
 online Skill at `/api/agent/v1/skills/cirdc-research/SKILL.md`. No archive download,

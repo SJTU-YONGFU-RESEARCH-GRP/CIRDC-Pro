@@ -1,5 +1,7 @@
 # Browser deployment
 
+[English](web.md) | [简体中文](web_CN.md) | [Website Guide](../README.md)
+
 The optional website reads the configured local metadata database. The reader and
 administrator applications have separate route tables and sessions. The reader
 application never registers administration routes.
@@ -142,7 +144,7 @@ then drains changes accumulated during backfill. `cirdc web index --max-rows
 100000` builds a bounded sample and exits; a normal invocation continues from its
 checkpoint. Only after all rows and pending events have been processed does the
 index become ready. A process lock prevents duplicate indexers. SQLite uses
-rollback journaling, not WAL, for the installed SQLite 3.34 runtime. Insufficient
+WAL journaling with commit generations to keep concurrent readers consistent. Insufficient
 disk space pauses progress without deleting the index. Details remain available
 by article number during backfill; partial search coverage is labeled.
 

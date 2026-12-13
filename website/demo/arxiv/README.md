@@ -2,7 +2,7 @@
 
 ## 2026-11-14 正文重构补充（当前材料状态）
 
-账号与正文重构任务见 `../../ACCOUNT_FAVORITES_HANDOFF.md`。本次从已存在缓存补充 `2611.14519v1` 的四张图片、PDF 原件和 TeX 源码包，逐文件摘要写入 manifest；原始 HTML 和 body 未改。既有启动命令和该篇深链接保持可用。下文关于缺图、PDF/TeX 未打包的文字是原捕获快照，已被本节更新；`observed_resources` 保留历史，不代表本次文件状态。
+本次从已存在缓存补充 `2611.14519v1` 的四张图片、PDF 原件和 TeX 源码包，逐文件摘要写入 manifest；原始 HTML 和 body 未改。既有启动命令和该篇深链接保持可用。下文关于缺图、PDF/TeX 未打包的文字是原捕获快照，已被本节更新；`observed_resources` 保留历史，不代表本次文件状态。
 
 第二篇 `reading-supplement/2611.14443v1/` 含 CC BY 4.0 的缓存原始 HTML、派生 body 和可用资产，作者和题名在原文内，来源、许可、render 与逐文件摘要见该目录 manifest。它目前是展示参考包，尚未加入 43 篇种子或单正文 API，由 Claude 接入本轮 Demo。
 

@@ -1,5 +1,7 @@
 # CNKI theses metadata maintenance
 
+[English](CNKI.md) | [简体中文](CNKI_CN.md) | [Project Overview](../README.md)
+
 The independent `cirdc.cnki` package manages doctoral (`CDFD`), master's
 (`CMFD`) and unspecified (`CDMD`) metadata. `CJFD` and `CPFD` database codes
 are reserved and accepted without assuming a thesis degree. MySQL and local

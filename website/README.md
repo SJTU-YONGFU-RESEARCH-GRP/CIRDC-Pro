@@ -1,102 +1,70 @@
 # CIRDC-Pro Website
 
-[English](README.md) | [简体中文](README_CN.md) | [Project overview](../README.md)
+[English](README.md) | [简体中文](README_CN.md) | [Project Overview](../README.md)
 
-The website turns the CIRDC metadata collection into a searchable research library.
-This directory contains its React frontend and Python API, managed by the parent
-repository's Git. Use the [root metadata engine](../README.md#metadata-backend) for
-long-lived collection; this package includes the compatibility modules needed by
-the website's existing administration workflows.
+The CIRDC-Pro website delivers a unified multi-source research library (**IEEE Xplore**, **arXiv**, and **CNKI Theses**), an isolated loopback administration workspace, and a native **AI Agent API & Hosted Streamable HTTP MCP** layer. This directory contains its React + TypeScript frontend and Starlette/Uvicorn Python API, maintained in the root Git repository.
 
-## Reader and administrator features
+For long-lived metadata collection, use the [root metadata engine](../README.md#metadata-maintenance-engine); this package retains compatibility modules needed by existing administration workflows.
 
-| Interface | Features |
+---
+
+## Reader, Administrator & AI Capabilities
+
+| Area | Capabilities |
 | --- | --- |
-| Search | Title, author, keyword and abstract search; DOI/article-number lookup; year, publication and curated venue-family filters; adjustable page sizes |
-| Paper details | Ordered author links, exact source-ID searches, abstracts, classified keywords and original-source links |
-| Citations | BibTeX, IEEE and GB/T 7714 formats; copy/download; individual or selected-result export |
-| Presentation | Chinese/English UI, six appearance presets and system mode, responsive layouts and KaTeX titles |
-| Administration | Account management, update plans/jobs/logs, index status and preflight, optional resource settings |
-| Optional reading resources | Provider-supplied cached bodies, chapter navigation, local PDFs and verified batch archives |
-| AI and application access | Public HTTP API, hosted Streamable HTTP MCP and online Skill instructions |
+| **Unified Search** | Search **IEEE**, **arXiv**, and **CNKI Theses** together or individually; exact DOI / article-number / arXiv-ID / thesis-ID lookup; curated IEEE venue families & optional demotion tiers; arXiv category guides; CNKI CLC/degree/institution filters; full-text paragraph search (`field=body`). |
+| **Paper Details & Cross-Links** | Ordered author links, exact source-ID search, abstracts, classified keywords, **IEEE ↔ arXiv cross-linked versions**, references, paper & patent citations, and in-library cited-by panels. |
+| **Enhanced Reading** | Responsive desktop & mobile layouts, Chinese/English UI, 6 appearance presets + system theme, KaTeX math rendering, TOC navigation, vector PDF reading, and upgraded image viewer (zoom, rotation, backdrop, formatted download). |
+| **Accounts, Favorites & Citations** | Self-registration and sign-in, synced reader preferences, personal favorites, individual or batch citations (**BibTeX**, **IEEE**, **GB/T 7714**), and verified batch PDF ZIP archives. |
+| **Optional Reading Resources** | Explicitly enabled `cirdc.web_resources` providers supply cached bodies, figures, local PDFs, and on-demand acquisition (`POST ensure`); missing resources are reported transparently. |
+| **AI Agent & Hosted MCP** | Public `/api/agent/v1` OpenAPI endpoints, Hosted Streamable HTTP MCP (`/api/agent/v1/mcp`), online `cirdc-research` Skill (`/api/agent/v1/skills/cirdc-research/SKILL.md`), `/developers/ai`, and `/llms.txt`—sharing the reader process and port with zero local adapter. |
+| **Administration Workspace** | Loopback-only (`127.0.0.1`) admin interface with Argon2 + CSRF protection: account audit, crawl/index plans & logs, preflight checks, CNKI inbox & shard ledger, read-only multi-node coordinator status, and optional resource provider settings. |
 
-The public installation supplies metadata browsing. Reading resources require an
-explicitly configured provider and available files/content. Missing resources are
-reported separately. Author identity browsing uses the existing index; optional
-profile acquisition is an explicit single-author operation.
+Open `/developers/ai` on any running reader for two copyable Agent prompts: connect the `cirdc-research` Skill to the current site, or clone and deploy a local CIRDC-Pro instance bound to that new address. See [Agent API & Hosted MCP Guide](docs/agent-api.md) ([中文](docs/agent-api_CN.md)).
 
-When the reader is running, open `/developers/ai` for two copyable Agent prompts:
-install the online Skill bound to the current site, or open an Agent conversation
-in the intended working directory for cloning, local deployment and Skill installation
-bound to that new instance. No directory input is required on the page.
-AI hosts can connect directly to `/api/agent/v1/mcp`; HTTP-capable agents can read
-`/api/agent/v1/skills/cirdc-research/SKILL.md`. These endpoints share the website
-process and port. No Skill archive or local MCP adapter installation is required.
-To make the Skill available across local Codex or Claude Code projects, use the
-[native symlink installer](docs/agent-api.md#native-skill-installation). It downloads
-one local Skill copy and links it into the selected host.
-See [direct integration](docs/agent-api.md) for API examples and resource requests.
+---
 
-## How the website fits together
+## Architecture & Source Layout
 
-| Source | Role |
+| Path | Responsibility |
 | --- | --- |
-| [web/src/](web/src/) | React + TypeScript reader and administration pages |
-| [src/cirdc/web/app.py](src/cirdc/web/app.py) | Starlette API, reader/admin routes and static assets |
-| [src/cirdc/web/index.py](src/cirdc/web/index.py) | SQLite FTS5 search projection, backfill and incremental synchronization |
-| [src/cirdc/web/auth.py](src/cirdc/web/auth.py) | Argon2 password hashes, sessions and account audit |
-| [tests/](tests/) / [web/tests/](web/tests/) | Python/API and frontend tests |
-| [deploy/](deploy/) / [tools/deploy_web.sh](tools/deploy_web.sh) | Service templates and release/rollback workflow |
+| [web/src/](web/src/) | React + TypeScript reader, image viewer, accounts, and administration UI |
+| [src/cirdc/web/app.py](src/cirdc/web/app.py) | Starlette API, reader/admin route isolation, static assets, and Hosted MCP |
+| [src/cirdc/web/index.py](src/cirdc/web/index.py) | WAL + commit-generation SQLite FTS5 search projection, backfill, and incremental sync |
+| [src/cirdc/web/auth.py](src/cirdc/web/auth.py) | Argon2 password hashes, sessions, self-registration, and account audit |
+| [tests/](tests/) / [web/tests/](web/tests/) | Python/API and frontend test suites |
+| [deploy/](deploy/) / [tools/deploy_web.sh](tools/deploy_web.sh) | Service templates and zero-surprise release/rollback workflow |
 
-Paper details read MySQL/MariaDB directly. Search reads a derived SQLite index.
-The indexer backfills existing records and consumes versioned database changes,
-committing the search projection before acknowledging each event. Account and index
-state live outside the source tree, selected by `CIRDC_WEB_STATE`.
+Paper details read authoritative metadata from MySQL/MariaDB directly; search reads the derived local SQLite FTS5 index. Account, session, receipt, and index state live outside the source tree under `CIRDC_WEB_STATE`.
 
-Reader and administrator applications use separate route tables and sessions.
-Administrator serving is restricted to loopback; writes require administrator
-authentication, same-origin checks and a session CSRF token.
+---
 
-## Local setup
+## Local Setup
 
-All commands below run from the **repository root**, unless stated otherwise.
-Use Python 3.12, uv, Node.js 22.12+ and npm. The metadata database must already
-be initialized and verified through the root package. Keep this environment
-separate from the root `.venv`; both packages import `cirdc`.
+Run all commands from the **repository root** unless noted. Requires Python 3.12, `uv`, Node.js 22.12+, npm, and a verified metadata database initialized through the root package. Keep `website/.venv-dev` separate from the root `.venv`.
 
-### 1. Install and build
+### 1. Install & Build
 
 ```sh
 sh tools/web setup
 sh tools/web build
-uv pip install --python website/.venv-dev/bin/python \
-  --reinstall-package cirdc-pro --no-deps ./website
+uv pip install --python website/.venv-dev/bin/python --reinstall-package cirdc-pro --no-deps ./website
 ```
 
-Setup installs the website's `dev,web` extras in `website/.venv-dev` and installs
-frontend dependencies. Build runs TypeScript checking and Vite, then produces a
-wheel and source archive under `website/dist/`. The final command refreshes the
-regular development install so it serves the newly built assets. Repeat it after
-source/asset changes, or use a deliberately configured editable development install.
+The final command refreshes the development install so it serves the newly built frontend assets.
 
-### 2. Configure storage and private state
+### 2. Configure Private Profile & State
 
-Create a private profile using [config.example.json](config.example.json).
-Configure a MySQL endpoint reachable from the website host, its dataset path and
-runtime paths. Root maintenance SSH profiles are not automatically translated by
-the website's configuration loader; provide the reachable endpoint or an existing
-tunnel explicitly.
+Create a private profile from [config.example.json](config.example.json) with a reachable MySQL endpoint and filesystem paths (root CLI SSH target pointers are not translated automatically by the website loader):
 
 ```sh
 export CIRDC_CONFIG=/path/to/private/reader.json
 export CIRDC_WEB_STATE="$HOME/.local/state/cirdc-web-dev"
 ```
 
-Use the same website state in each terminal; select the per-service profile shown below. Keep state on local storage; it contains
-the account/session database, search index and indexer checkpoints. Initial search
-backfill requires at least 20 GiB free on the index volume.
+Keep `CIRDC_WEB_STATE` on local storage. Initial full-catalog search backfill requires at least 20 GiB free on the index volume.
 
-### 3. Initialize accounts and run the indexer
+### 3. Initialize Accounts & Run the Indexer
 
 For a **new** website state directory:
 
@@ -104,96 +72,61 @@ For a **new** website state directory:
 website/.venv-dev/bin/python -m cirdc.cli web init-users --username admin
 ```
 
-This prompts for an initial password and creates the explicitly named administrator.
-Alternatively, omit `--username` and define `web.bootstrap_users` in the private
-profile as a list of `{"username": "admin", "role": "admin"}` and reader entries.
-At least one administrator is required. Actual server account lists stay private.
-Further accounts are managed by the authenticated administrator.
-Existing accounts are preserved; website accounts are independent of OS accounts,
-and first login requires a password change.
-
-Prepare indexing explicitly with setup credentials, then run the indexer using
-its restricted account. See [database access roles](docs/database-access.md) for
-the grants and per-service profiles.
+Alternatively, omit `--username` and configure `web.bootstrap_users` in the private profile (at least one `admin` entry required). Prepare indexing with setup credentials, then run the indexer with its restricted account (see [database access roles](docs/database-access.md)):
 
 ```sh
-CIRDC_CONFIG=/path/to/private/setup.json \
-  website/.venv-dev/bin/python -m cirdc.cli web init-index
-```
-
-Run the indexer in its own terminal:
-
-```sh
+CIRDC_CONFIG=/path/to/private/setup.json website/.venv-dev/bin/python -m cirdc.cli web init-index
 CIRDC_CONFIG=/path/to/private/indexer.json website/.venv-dev/bin/python -m cirdc.cli web index
 ```
 
-It builds/resumes the index and then continues consuming changes. `--max-rows N`
-limits the initial backfill; `--once` exits after the initial backfill, if needed,
-and one incremental/author-backfill pass. A bounded or partial index does not
-establish complete search coverage. Indexing installs its database capture/queue
-support but does not start IEEE collection.
+Use `--max-rows N` to bound initial backfill or `--once` to exit after one backfill/incremental pass.
 
-### 4. Start the reader and administrator
-
-In separate terminals, with the same website state and separate database profiles:
+### 4. Start Reader & Administrator
 
 ```sh
 CIRDC_CONFIG=/path/to/private/reader.json sh tools/web serve --interface reader --host 127.0.0.1 --port 18090
-```
-
-```sh
 CIRDC_CONFIG=/path/to/private/writer.json sh tools/web serve --interface admin --host 127.0.0.1 --port 18091
 ```
 
-Open [the reader](http://127.0.0.1:18090/) and
-[administration](http://127.0.0.1:18091/admin/). These are local development ports.
+Open `http://127.0.0.1:18090/` (reader) and `http://127.0.0.1:18091/admin/` (admin). Set `CIRDC_WEB_READER_AUTH=public` to allow anonymous read-only reader access; administrator login remains enforced on loopback.
 
-The reader requires sign-in by default. `CIRDC_WEB_READER_AUTH=public` enables
-anonymous, read-only reader access; administrator authentication remains required.
-Keep the administrator on loopback and use an authorized tunnel when accessing it remotely.
+---
 
-## Tests and packages
-
-From the repository root:
+## Testing, Building & Deployment
 
 ```sh
 sh tools/web test
 sh tools/web build
 ```
 
-For the Python suite with database integration, run inside the website directory:
+Isolated database integration tests (run inside `website/`):
 
 ```sh
 cd website
-CIRDC_INTEGRATION=1 CIRDC_CONFIG=/path/to/private/website-test-profile.json \
-  .venv-dev/bin/python -m pytest
+CIRDC_INTEGRATION=1 CIRDC_CONFIG=/path/to/private/website-test-profile.json .venv-dev/bin/python -m pytest
 ```
 
-Integration fixtures use connection-local temporary tables and isolated test paths;
-select a verified isolated test context. The website wheel includes built frontend
-assets. The root maintenance distribution is built and checked separately.
-Node.js is required for frontend development/building; serving a built wheel uses Python.
-
-## Deployment and further guides
-
-For an **existing configured deployment**, the root command is:
+Release to an **existing configured deployment** from the repository root:
 
 ```sh
 CIRDC_WEB_ROOT=/path/to/existing/deployment sh tools/web deploy RELEASE_ID
 ```
 
-This is a release operation, separate from local setup. It requires existing private
-state, services and a rollback wheel. The workflow builds a source snapshot before
-stopping services, installs the wheel offline, preserves dependency/provider versions,
-and restores the prior release if activation checks fail. Website deployment does
-not start or resume metadata maintenance.
+The deploy script builds a snapshot before stopping services, installs offline, preserves dependency/provider versions, and rolls back automatically if activation checks fail.
 
-- [Project overview and metadata backend](../README.md)
-- [Shared development/runtime workflow](../docs/LOCAL_REMOTE_WORKFLOW.md)
-- [Website behavior, search consistency and deployment](docs/web.md)
-- [Direct Agent API, hosted MCP and online Skill](docs/agent-api.md)
-- [Explicit single-author profiles](docs/authors.md)
-- [CC BY 4.0 license](LICENSE) and [upstream attribution](../README.md#attribution)
+---
 
-Keep credentials, deployment profiles, account state, indexes and document stores
-outside Git.
+## Further Documentation
+
+| Guide | English | 简体中文 |
+| --- | --- | --- |
+| Project Overview & Backend | [../README.md](../README.md) | [../README_CN.md](../README_CN.md) |
+| Website Behavior, Search Consistency & Rollback | [docs/web.md](docs/web.md) | [docs/web_CN.md](docs/web_CN.md) |
+| Direct Agent API, Hosted MCP & Online Skill | [docs/agent-api.md](docs/agent-api.md) | [docs/agent-api_CN.md](docs/agent-api_CN.md) |
+| arXiv Multi-Path Reading & Rendering | [docs/arxiv-reading.md](docs/arxiv-reading.md) | [docs/arxiv-reading_CN.md](docs/arxiv-reading_CN.md) |
+| CNKI Reading, Vector PDF & Full-Text Search | [docs/cnki-reading.md](docs/cnki-reading.md) | [docs/cnki-reading_CN.md](docs/cnki-reading_CN.md) |
+| Explicit Single-Author Profiles | [docs/authors.md](docs/authors.md) | [docs/authors_CN.md](docs/authors_CN.md) |
+| Database Roles & IEEE Author API | [docs/database-access.md](docs/database-access.md) · [docs/ieee-author-api.md](docs/ieee-author-api.md) | — |
+| Shared Development / Runtime Workflow | [../docs/LOCAL_REMOTE_WORKFLOW.md](../docs/LOCAL_REMOTE_WORKFLOW.md) | — |
+
+Licensed under [CC BY 4.0](LICENSE). Keep credentials, deployment profiles, account state, indexes, and document stores outside Git.

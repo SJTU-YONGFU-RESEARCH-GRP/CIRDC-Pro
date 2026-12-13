@@ -1,5 +1,7 @@
 # CNKI local thesis reading bundles
 
+[English](cnki-reading.md) | [简体中文](cnki-reading_CN.md) | [Website Guide](../README.md)
+
 WO-3 provides an explicit, local ingestion command in the website package. It
 reads an already authorised file and produces a reading bundle and a flat
 Stage-4 enrichment patch. It does not acquire papers, write catalog databases,
