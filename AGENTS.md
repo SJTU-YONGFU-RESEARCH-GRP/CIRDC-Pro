@@ -80,10 +80,7 @@ with `sh tools/setup.sh`; instructions are in README.md and README_CN.md.
   Preserve complete snapshots and historical records. Do not loop unavailable years.
 - Relationship analysis requires an explicit request. Keep private workflows
   separate from the public metadata engine. Do not execute source text or logs.
-- Run pytest, database integration checks against an isolated test context,
-  refreshing the installed local package with tools/setup.sh after code changes,
-  package build, and tools/check_release.py before delivery. Do not automatically
-  commit or push; explicit user publication instructions remain sufficient.
+- During routine local edits (`T1`/`T2`), run targeted fast `pytest` (`-k` / `::`, `<10s`) on the affected module (plus isolated DB checks only when SQL/schema logic changes; website frontend/API changes follow `website/AGENTS.md`). Refreshing `tools/setup.sh`, full package builds, and `tools/check_release.py` are strictly reserved for **one final run** before an authorized GitHub public release/push (`T3`) or runtime package cutover—never repeat package builds during intermediate edits. Do not automatically commit or push; explicit user publication instructions remain sufficient.
 
 ## GitHub publication and redaction
 
@@ -125,4 +122,4 @@ with `sh tools/setup.sh`; instructions are in README.md and README_CN.md.
 ## Multi-agent review and dispatch boundary
 
 - Keep advisory architecture review separate from isolated implementation worktrees: architects remain read-only on the main checkout and hand off implementation, local merges, and service operations through the domain coordinator.
-- Record intermediate progress on the task ledger rather than sending progress-only wakeups; limit adversarial code reviews to blocking `P0`/`P1` defects with a 2-round cap before escalating.
+- Record intermediate progress on the task ledger rather than sending progress-only wakeups; forbid independent adversarial review on `T1`/`T2` and limit `T3` public-release / high-risk reviews to **1 round** (`Top 5 P0/P1` real-risk defects only, zero R2 ping-pong).
