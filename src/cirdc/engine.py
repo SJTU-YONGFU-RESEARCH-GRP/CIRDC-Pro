@@ -28,6 +28,21 @@ def require_maintenance_scope(params):
                          'this engine supports ordinary maintenance only')
 
 
+def _completion_outcome(counts):
+    unfinished = []
+    if counts.get('pending'):
+        unfinished.append(f"{counts['pending']} pending task(s)")
+    if counts.get('running'):
+        unfinished.append(f"{counts['running']} running task(s)")
+    if counts.get('exports_pending'):
+        unfinished.append(f"{counts['exports_pending']} pending export(s)")
+    if unfinished:
+        return 'blocked', 'unfinished_work: cannot mark job completed with ' + ', '.join(unfinished)
+    if any(counts.get(s) for s in ('failed', 'blocked', 'deferred')):
+        return 'partial', ''
+    return 'completed', ''
+
+
 class FutureYearPending(UpstreamError):
     def __init__(self, kind, year):
         super().__init__('future_year_pending', 'The future publication year currently has no indexed records')
@@ -666,8 +681,10 @@ class Service:
                         return finish('blocked', blocked)
                     if stopping[0] or (budget and processed >= budget):
                         return finish('paused')
+                self.flush_exports(run_id)
                 counts = self.store.counts(run_id)
-                return finish('partial' if any(counts.get(s) for s in ('failed', 'blocked', 'deferred')) else 'completed')
+                status, error = _completion_outcome(counts)
+                return finish(status, error)
         finally:
             for provider in providers:
                 if isinstance(provider, IEEE):
@@ -715,8 +732,8 @@ class Service:
                     if task is None:
                         self.flush_exports(run_id)
                         counts = self.store.counts(run_id)
-                        status = 'partial' if any(counts.get(s) for s in ('failed', 'blocked', 'deferred')) else 'completed'
-                        self.store.set_run(run_id, status=status, stats=stats)
+                        status, error = _completion_outcome(counts)
+                        self.store.set_run(run_id, status=status, stats=stats, error=error)
                         return
                     self.store.task_state(task['id'], 'running')
                     try:

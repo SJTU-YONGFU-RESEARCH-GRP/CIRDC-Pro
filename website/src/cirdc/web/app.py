@@ -92,7 +92,8 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
     class Guard(BaseHTTPMiddleware):
         async def dispatch(self, request, call_next):
             path = request.url.path
-            agent_request = interface == 'reader' and path.startswith('/api/agent/v1/')
+            agent_request = (interface == 'reader' and path.startswith('/api/agent/v1/')
+                             and '..' not in path.split('/'))
             if interface == 'reader' and (path.startswith('/admin') or path.startswith('/api/admin')):
                 return response({'error': 'not_found'}, 404)
             if interface == 'admin' and request.url.hostname not in ('localhost', '127.0.0.1', '::1'):
@@ -105,9 +106,20 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                 return response({'error': getattr(error, 'code', 'resource_unavailable')}, status)
             policy = policy or {}
             if agent_request:
-                mcp_request = path == '/api/agent/v1/mcp'
-                policy = {'machine': True, 'write': mcp_request or bool(re.fullmatch(r'/api/agent/v1/(?:cnki/)?papers/[0-9]{1,64}/ensure', path)),
-                          'body_limit': 65536 if mcp_request else 4096}
+                mcp_post = request.method == 'POST' and path == '/api/agent/v1/mcp'
+                ieee_ensure_post = request.method == 'POST' and bool(re.fullmatch(r'/api/agent/v1/papers/[0-9]{1,64}/ensure', path))
+                cnki_ensure_post = request.method == 'POST' and bool(re.fullmatch(r'/api/agent/v1/cnki/papers/[0-9]{1,64}/ensure', path))
+                has_arxiv_resources = any(getattr(p, 'identifier', None) == 'arxiv-resources'
+                                          for p in getattr(resources, 'providers', []))
+                arxiv_ensure_post = (
+                    request.method == 'POST' and has_arxiv_resources
+                    and bool(re.fullmatch(r'/api/agent/v1/arxiv/papers/[0-9]{1,64}/versions/[0-9]{1,64}/ensure', path))
+                )
+                body_limit = (65536 if mcp_post else 4096 if ieee_ensure_post else
+                              1024 if (cnki_ensure_post or arxiv_ensure_post) else 0)
+                policy = {'machine': True,
+                          'write': mcp_post or ieee_ensure_post or cnki_ensure_post or arxiv_ensure_post,
+                          'body_limit': body_limit}
             from .references import enabled as references_enabled
             from .paper_citations import enabled as citations_enabled
             from .patent_citations import enabled as patent_citations_enabled
@@ -133,7 +145,7 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
             if interface == 'reader' and re.fullmatch(r'/api/author-profiles/ieee/[0-9]{1,64}/ensure', path):
                 policy = {**policy, 'write': True}
             personal_request = path.startswith(('/api/me/', '/api/auth/'))
-            if public_reader and path.startswith('/api/'):
+            if (public_reader or agent_request) and path.startswith('/api/'):
                 if request.method not in ('GET', 'HEAD') and not policy.get('write') and not personal_request:
                     result = response({'error': 'read_only'}, 405)
                     result.headers['Allow'] = 'GET, HEAD'
@@ -164,7 +176,8 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                     return response({'error': 'administrator_required'}, 403)
                 if user and not machine and request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and not secrets.compare_digest(request.headers.get('x-csrf-token', ''), user['csrf']):
                     return response({'error': 'csrf_rejected'}, 403)
-                if path in ('/api/papers', '/api/agent/v1/papers', '/api/search/unified', '/api/agent/v1/search', '/api/arxiv/papers', '/api/cnki/papers'):
+                if path in ('/api/papers', '/api/agent/v1/papers', '/api/search/unified', '/api/agent/v1/search',
+                            '/api/arxiv/papers', '/api/agent/v1/arxiv/papers', '/api/cnki/papers', '/api/agent/v1/cnki/papers'):
                     key = ('ip', request.client.host if request.client else 'unknown') if public_reader or agent_request else ('account', user['username'])
                     if not search_limit.allow(key):
                         return response({'error': 'rate_limited'}, 429)
@@ -401,15 +414,21 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                    Route('/api/authors', authors), Route('/api/authors/{source}/{author_id}', author)]
         from .arxiv import configured_catalog, routes as arxiv_routes
         arxiv_catalog = configured_catalog()
-        routes += arxiv_routes(arxiv_catalog)
+        if arxiv_catalog is not None:
+            routes += arxiv_routes(arxiv_catalog)
+            routes += arxiv_routes(arxiv_catalog, prefix='/api/agent/v1/arxiv')
         from .cnki import Catalog as CnkiCatalog, routes as cnki_routes
         cnki_profile = os.environ.get('CIRDC_CNKI_READER_CONFIG')
         cnki_catalog = CnkiCatalog(cnki_profile) if cnki_profile else None
-        routes += cnki_routes(cnki_catalog)
+        if cnki_catalog is not None:
+            routes += cnki_routes(cnki_catalog)
+            routes += cnki_routes(cnki_catalog, prefix='/api/agent/v1/cnki')
         from .cnki_acquisition import acquisition_routes
         routes += acquisition_routes(cnki_catalog)
         from .cnki_agent import routes as cnki_agent_routes
         routes += cnki_agent_routes(cnki_catalog)
+        if cnki_catalog is not None:
+            routes += cnki_agent_routes(cnki_catalog, prefix='/api/agent/v1/cnki')
 
         def ieee_query(params, demoted, token):
             if params.get('field') == 'body':
@@ -447,20 +466,10 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         routes += personal_routes(personal, Archives(personal, lambda: app), response, body)
         from .cross_links import routes as cross_link_routes
         routes += cross_link_routes(arxiv_catalog, directory, response)
-        from .agent import AgentAPI
-        agent_api = AgentAPI(resources, papers, paper, unified=unified_papers)
-        if cnki_catalog is not None:
-            from .agent import answer
-            original_capabilities = agent_api.capabilities
-
-            async def capabilities(request):
-                result = await original_capabilities(request)
-                value = json.loads(result.body)
-                value['sources']['cnki'] = {'enabled': True, 'api_base': '/api/cnki',
-                                            'ensure': True, 'read_only': False}
-                return answer(value, result.status_code)
-
-            agent_api.capabilities = capabilities
+        from .agent import AgentAPI, arxiv_resource_routes
+        routes += arxiv_resource_routes(resources, arxiv_catalog)
+        agent_api = AgentAPI(resources, papers, paper, unified=unified_papers,
+                             arxiv_catalog=arxiv_catalog, cnki_catalog=cnki_catalog)
         routes += agent_api.routes()
         from .agent_mcp import ResearchMCP, MCP_PATH
         research_mcp = ResearchMCP()
@@ -468,13 +477,19 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
         routes.append(Route(MCP_PATH, research_mcp))
     else:
         def runs(request):
+            from ..engine import Service
             with closing(Store(config)) as store:
                 values = store.execute('SELECT id,status,params,error,heartbeat,created_at FROM runs ORDER BY created_at DESC,id DESC LIMIT 50')
-            for value in values:
-                value['params'] = json.loads(value['params'])
-                for name in ['heartbeat', 'created_at']:
-                    value[name] = str(value[name])
-            return response({'items': values})
+                service = Service(config, store=store, provider=object())
+                for value in values:
+                    value['params'] = json.loads(value['params'])
+                    for name in ['heartbeat', 'created_at']:
+                        value[name] = str(value[name])
+                    compatibility = service.assess_run_compatibility(run=value, run_id=value['id'])
+                    value['compatibility'] = compatibility
+                    value['actions'] = service._run_actions(compatibility, value)
+            maintenance_managed = bool((config.web.get('maintenance') or {}).get('enabled'))
+            return response({'items': values, 'maintenance_managed': maintenance_managed})
 
         def run_status(request):
             value = invoke('status', config, run_id=request.path_params['run_id'])
@@ -497,16 +512,27 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
             return response({'log': content})
 
         async def operation(request):
+            from ..engine import Service
             action = request.path_params['action']
             if action not in ('doctor', 'plan', 'update', 'resume', 'retry'):
                 return response({'error': 'not_found'}, 404)
             try:
                 data = await body(request)
+                if not isinstance(data, dict):
+                    raise ValueError()
                 params = {}
+                compat_rejection = None
                 if action in ('plan', 'update'):
-                    params['stage'] = data.get('stage', 'all')
-                    if params['stage'] not in ('all', 'catalog', 'metadata', 'enrich'):
-                        raise ValueError()
+                    stage = data.get('stage', 'all')
+                    raw_scope = {k: v for k, v in data.items() if v is not None and v != ''}
+                    raw_scope['stage'] = stage
+                    scope_check = Service(config, store=object(), provider=object()).assess_run_compatibility(params=raw_scope)
+                    if action == 'update' and not scope_check['executable']:
+                        compat_rejection = scope_check
+                    else:
+                        params['stage'] = stage
+                        if params['stage'] not in ('all', 'catalog', 'metadata', 'enrich'):
+                            raise ValueError()
                     if data.get('publication'):
                         if not re.fullmatch(r'[0-9]{1,64}', str(data['publication'])):
                             raise ValueError()
@@ -515,17 +541,49 @@ def create_app(config, interface='reader', resource_providers=None, reader_auth=
                         params['year'] = int(data['year'])
                         if not 1800 <= params['year'] <= 2200:
                             raise ValueError()
+                    if 'workers' in data and data['workers'] is not None:
+                        params['workers'] = data['workers']
                 if action in ('resume', 'retry'):
                     if not re.fullmatch(r'[0-9a-f]{32}', str(data.get('run_id', ''))):
                         raise ValueError()
                     params['run_id'] = data['run_id']
-                if action in ('update', 'resume', 'retry'):
-                    preflight = await run_in_threadpool(invoke, 'doctor', config)
-                    if preflight.get('status') != 'ready':
-                        return response({'error': 'preflight_failed', 'message': '数据库或元数据目录尚未就绪，请先检查服务预检。'}, 503)
-                value = await run_in_threadpool(invoke, action, config, **params)
+                if compat_rejection is not None:
+                    value = {'status': 'error', 'error': compat_rejection['code'],
+                             'code': compat_rejection['code'], 'owner': compat_rejection['owner'],
+                             'message': compat_rejection['reason']}
+                elif action in ('update', 'resume', 'retry') and (config.web.get('maintenance') or {}).get('enabled'):
+                    value = await run_in_threadpool(invoke, action, config, **params)
+                elif action in ('resume', 'retry'):
+                    def _check_run():
+                        with closing(Store(config)) as store:
+                            svc = Service(config, store=store, provider=object())
+                            return svc.assess_run_compatibility(run_id=params['run_id'])
+                    try:
+                        run_check = await run_in_threadpool(_check_run)
+                    except ValueError as err:
+                        run_check = {'executable': False, 'owner': 'website_compat',
+                                     'code': getattr(err, 'code', 'operation_failed'), 'reason': str(err)}
+                    except Exception:
+                        run_check = None
+                    if run_check is not None and not run_check['executable']:
+                        value = {'status': 'error', 'error': run_check['code'],
+                                 'code': run_check['code'], 'owner': run_check['owner'],
+                                 'message': run_check['reason']}
+                    else:
+                        preflight = await run_in_threadpool(invoke, 'doctor', config)
+                        if preflight.get('status') != 'ready':
+                            return response({'error': 'preflight_failed', 'message': '数据库或元数据目录尚未就绪，请先检查服务预检。'}, 503)
+                        value = await run_in_threadpool(invoke, action, config, **params)
+                else:
+                    if action == 'update':
+                        preflight = await run_in_threadpool(invoke, 'doctor', config)
+                        if preflight.get('status') != 'ready':
+                            return response({'error': 'preflight_failed', 'message': '数据库或元数据目录尚未就绪，请先检查服务预检。'}, 503)
+                    value = await run_in_threadpool(invoke, action, config, **params)
             except (ValueError, TypeError):
                 return response({'error': 'invalid_parameters'}, 422)
+            if value.get('status') == 'error' and 'error' not in value:
+                value = {**value, 'error': value.get('code', 'operation_failed')}
             await run_in_threadpool(accounts.audit, request.state.user['username'], action,
                                     value.get('run_id', params.get('run_id', '')), json.dumps(params))
             return response(value, 409 if value.get('status') == 'error' else 202 if action in ('update', 'resume', 'retry') else 200)

@@ -65,4 +65,26 @@ MCP 工具直接路由至同一应用内部，与 HTTP 接口共享参数校验�
 - 正文按完整语义块并绑定精确文档版本与哈希进行游标分页；单个超大语义块完整返回并附带告警，不会截断或改写缓存原文。
 - 插图就绪进度可独立推进，同时正文内容与分页游标始终锁定在同一不可变版本上。
 
+---
+
+## 三层鉴权边界与能力声明契约
+
+网站在 `Guard` 中严格隔离三层权限边界，绝不通过放宽浏览器读者鉴权或绕过 `Guard` 来适配 Agent：
+
+1. **公开 Agent / MCP 层（`/api/agent/v1/*`）**：无需登录会话、不读取用户 Cookie、支持无凭据 CORS。默认严格只读（`GET`/`HEAD`），仅对精确 `POST` 白名单与请求体上限放行写操作：
+   - `POST /api/agent/v1/mcp`（上限 65,536 字节）
+   - `POST /api/agent/v1/papers/{number}/ensure`（上限 4,096 字节）
+   - `POST /api/agent/v1/cnki/papers/{paper_id}/ensure`（上限 1,024 字节）
+   - `POST /api/agent/v1/arxiv/papers/{paper_id}/versions/{version}/ensure`（上限 1,024 字节，仅当 `arxiv-resources` 插件启用时放行）
+   同时对 `/api/agent/v1/papers`、`/api/agent/v1/search`、`/api/agent/v1/arxiv/papers`、`/api/agent/v1/cnki/papers` 施加与读者端一致的检索限流。
+2. **浏览器读者层（`/api/papers`、`/api/arxiv/*`、`/api/cnki/*`、`/api/resources/*`、`/api/search/unified`、`/api/me/*`）**：受 `CIRDC_WEB_READER_AUTH` 控制（默认 `required`）。在 `required` 模式下，匿名直访读者路由继续返回 `401 authentication_required`；个人 `/api/me/*` 路由始终要求已登录读者会话。
+3. **管理端层（`/admin/*`、`/api/admin/*`）**：独立回环监听与管理员会话隔离，读者端恒返回 `404`；Agent REST 与 MCP 均强制拒绝路径穿越以及向 `/api/admin/*`、`/api/me/*` 转发。
+
+### 统一 `/api/agent/v1` 命名空间与单一事实能力源
+
+- **IEEE**：`api_base` 为 `/api/agent/v1`，按实际是否挂载 `content`/`pdf` 插件如实声明 `ensure` 与 `read_only`。
+- **arXiv**：配置 `CIRDC_ARXIV_READER_CONFIG` 后挂载 `/api/agent/v1/arxiv` 只读路由（`/papers`、`/overview`、`/resolve`、`/papers/{paper_id}`、`/papers/{paper_id}/versions`）；仅当 `arxiv-resources` 插件同时启用时，额外委托挂载 4 个资源路由（`.../resources`、`.../content`、`POST .../ensure`、`/requests/{request_id}`）并声明 `resources_enabled=true`、`ensure=true`。
+- **CNKI**：配置 `CIRDC_CNKI_READER_CONFIG` 后挂载 `/api/agent/v1/cnki` 只读路由（`/papers`、`/overview`、`/resolve`、`/advisors`、`/papers/{paper_id}`、`/references`、`/references/{order}`、`/resources`、`/content`、`/passages`、`/cited-by` 及本地 PDF/插图下载）与 `POST .../ensure`、`GET /requests/{request_id}`，且详情与资源状态中的 `acquisition.status_url` 指向 `/api/agent/v1/cnki/requests/...`。**仅当真实配置了回环 coordinator 时，`sources.cnki.ensure` 才为 `true`**；未配置 coordinator 时绝不虚报 `ensure=true`，且 `POST .../ensure` 返回 `503`。
+- **REST / MCP / OpenAPI 一致性**：`/api/agent/v1/capabilities`、MCP `tools/list` 与 `/api/agent/v1/openapi.json` 共享同一份 `AgentAPI.describe_capabilities()` 实时配置；所有 MCP 工具全部转发至 `/api/agent/v1/...`，联合检索 `/api/agent/v1/search` 返回的 `detail_url` 也全部指向 `/api/agent/v1/...`，确保在读者端 `required` 鉴权模式下匿名 Agent 与 MCP 不再撞 401。
+
 > 完整英文规范与全部边界细节见 [agent-api.md](agent-api.md)。

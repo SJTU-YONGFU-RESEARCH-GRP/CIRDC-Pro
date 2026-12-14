@@ -551,7 +551,7 @@ def configured_catalog():
     return Catalog(profile) if profile else None
 
 
-def routes(catalog=None):
+def routes(catalog=None, *, prefix="/api/arxiv"):
     catalog = catalog or configured_catalog()
     if catalog is None:
         return []
@@ -608,10 +608,11 @@ def routes(catalog=None):
         except (OSError, RuntimeError, sqlite3.Error, pymysql.MySQLError):
             return JSONResponse({"error": "arxiv_catalog_unavailable"}, status_code=503)
 
+    base = prefix.rstrip("/")
     return [
-        Route("/api/arxiv/papers", endpoint),
-        Route("/api/arxiv/overview", endpoint),
-        Route("/api/arxiv/resolve", endpoint),
-        Route("/api/arxiv/papers/{paper_id:int}", endpoint),
-        Route("/api/arxiv/papers/{paper_id:int}/versions", endpoint),
+        Route(base + "/papers", endpoint),
+        Route(base + "/overview", endpoint),
+        Route(base + "/resolve", endpoint),
+        Route(base + "/papers/{paper_id:int}", endpoint),
+        Route(base + "/papers/{paper_id:int}/versions", endpoint),
     ]

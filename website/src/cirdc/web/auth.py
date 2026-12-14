@@ -110,6 +110,16 @@ class Accounts:
         db.execute('INSERT INTO audit(at,actor,action,target,detail) VALUES(?,?,?,?,?)',
                    (time.time(), actor, action, str(target), str(detail)[:1000]))
 
+    @staticmethod
+    def _recheck_user(db, user):
+        """Revalidate the snapshot used by Argon2 while holding the write lock."""
+        if not user or not user['active']:
+            return None
+        return db.execute(
+            'SELECT role,must_change FROM users WHERE username=? AND password_hash=? '
+            'AND active=1 AND role=?',
+            (user['username'], user['password_hash'], user['role'])).fetchone()
+
     def login(self, username, password, interface, ip):
         if not isinstance(username, str) or not isinstance(password, str) or len(password) > 1024:
             raise ValueError('Invalid credentials')
@@ -123,22 +133,24 @@ class Accounts:
             correct = self.hasher.verify(user['password_hash'] if user else self.dummy, password)
         except (VerificationError, InvalidHashError):
             correct = False
-        allowed = correct and user and user['active'] and (interface != 'admin' or user['role'] == 'admin')
-        if not allowed:
-            with self.db() as db:
-                db.execute('INSERT INTO attempts(username,ip,at) VALUES(?,?,?)', (username, ip, time.time()))
-                self.audit(username, 'login_failed', '', '', db)
-            raise ValueError('Username or password is incorrect')
-        token = secrets.token_urlsafe(32)
-        csrf = secrets.token_urlsafe(32)
         with self.db() as db:
-            db.execute('DELETE FROM sessions WHERE expires<?', (time.time(),))
-            db.execute('DELETE FROM attempts WHERE username=?', (username,))
-            db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',
-                       (hashlib.sha256(token.encode()).hexdigest(), username, interface, csrf,
-                        time.time() + session_lifetime(interface)))
-            self.audit(username, 'login', interface, '', db)
-        return token, {'username': username, 'role': user['role'], 'must_change': bool(user['must_change']), 'csrf': csrf}
+            db.execute('BEGIN IMMEDIATE')
+            current = self._recheck_user(db, user) if correct else None
+            if current and (interface == 'reader' or (interface == 'admin' and current['role'] == 'admin')):
+                token = secrets.token_urlsafe(32)
+                csrf = secrets.token_urlsafe(32)
+                db.execute('DELETE FROM sessions WHERE expires<?', (time.time(),))
+                db.execute('DELETE FROM attempts WHERE username=?', (username,))
+                db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)',
+                           (hashlib.sha256(token.encode()).hexdigest(), username, interface, csrf,
+                            time.time() + session_lifetime(interface)))
+                self.audit(username, 'login', interface, '', db)
+                return token, {'username': username, 'role': current['role'],
+                               'must_change': bool(current['must_change']), 'csrf': csrf}
+            db.execute('INSERT INTO attempts(username,ip,at) VALUES(?,?,?)', (username, ip, time.time()))
+            self.audit(username, 'login_failed', '', '', db)
+        # Commit the failure and its rate-limit entry before reporting rejection.
+        raise ValueError('Username or password is incorrect')
 
     def session(self, token, interface):
         if not token:
@@ -175,7 +187,9 @@ class Accounts:
         if not isinstance(new_password, str) or len(new_password) < 8 or len(new_password) > 1024:
             raise ValueError('New password must have 8 to 1024 characters')
         with self.db() as db:
-            row = db.execute('SELECT password_hash FROM users WHERE username=?', (username,)).fetchone()
+            row = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+        if not row or not row['active']:
+            raise ValueError('Current password is incorrect')
         try:
             self.hasher.verify(row['password_hash'], current_password)
         except VerificationError:
@@ -186,18 +200,27 @@ class Accounts:
             same = False
         if same:
             raise ValueError('Choose a different password')
-        self.reset(username, new_password, must_change=False, actor=username)
+        value = self.hasher.hash(new_password)
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not self._recheck_user(db, row):
+                raise ValueError('Current password is incorrect')
+            self._write_password(db, username, value, must_change=False, actor=username)
+
+    def _write_password(self, db, username, value, must_change, actor):
+        updated = db.execute('UPDATE users SET password_hash=?,must_change=? WHERE username=?',
+                             (value, int(must_change), username))
+        if not updated.rowcount:
+            raise ValueError('Unknown account')
+        db.execute('DELETE FROM sessions WHERE username=?', (username,))
+        self.audit(actor, 'password_reset', username, '', db)
 
     def reset(self, username, password, must_change=True, actor='local-cli'):
         if not isinstance(password, str) or not 8 <= len(password) <= 1024:
             raise ValueError('Password must have 8 to 1024 characters')
         value = self.hasher.hash(password)
         with self.db() as db:
-            if not db.execute('SELECT 1 FROM users WHERE username=?', (username,)).fetchone():
-                raise ValueError('Unknown account')
-            db.execute('UPDATE users SET password_hash=?,must_change=? WHERE username=?', (value, int(must_change), username))
-            db.execute('DELETE FROM sessions WHERE username=?', (username,))
-            self.audit(actor, 'password_reset', username, '', db)
+            self._write_password(db, username, value, must_change, actor)
 
     def disable(self, username, active, actor):
         if username == actor and not active:

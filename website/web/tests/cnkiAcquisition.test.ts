@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
+import {hasLocalPdf,recheckPdf,trackAcquisition,verifyPdf} from '../src/cnkiAcquisition.ts';
 Object.assign(globalThis,{document:{documentElement:{lang:''}},window:{addEventListener(){}}});
 const {setLanguage,t}=await import('../src/i18n.ts');
 setLanguage('en',false);
@@ -29,6 +30,60 @@ test('CNKI details submit only on demand and refresh references when the PDF arr
   assert.match(detail, new RegExp(message));
   assert.notEqual(t(message), message);
  }
+});
+
+const missing={acquisition:{state:'ready',request_id:null},resources:{resources:{pdf:{state:'missing'}}}};
+const readable={resources:{resources:{pdf:{state:'ready'}}}};
+const ready=trackAcquisition({state:'ready',request_id:'request-7'});
+
+test('coordinator readiness permits three automatic checks, then one check per click', () => {
+ assert.equal(hasLocalPdf(missing),false);
+ let current=ready;
+ for(let i=0;i<3;i++){
+  assert.equal(current.phase,'checking');
+  current=verifyPdf(current,missing);
+ }
+ assert.equal(current.phase,'exhausted');
+ assert.equal(current.receipt.request_id,'request-7');
+ assert.equal(verifyPdf(current,readable),current);
+ const manual=recheckPdf(current);
+ assert.equal(manual.phase,'manual');
+ assert.equal(recheckPdf(manual),manual);
+ assert.equal(verifyPdf(manual,missing).phase,'exhausted');
+ assert.equal(hasLocalPdf(readable),true);
+ const success=verifyPdf(manual,readable);
+ assert.equal(success.phase,'confirmed');
+ assert.equal(success.receipt.request_id,'request-7');
+ assert.equal(recheckPdf(success),success);
+});
+
+test('verification errors stop checks and allow manual recovery without losing the receipt', () => {
+ for(const response of [null,{acquisition:{state:'unavailable',next_action:'wait'}}]){
+  const error=verifyPdf(ready,response);
+  assert.equal(error.phase,'error');
+  assert.equal(error.receipt.request_id,'request-7');
+  const manual=recheckPdf(error);
+  assert.equal(verifyPdf(manual,missing).phase,'exhausted');
+  assert.equal(verifyPdf(manual,readable).phase,'confirmed');
+ }
+ for(const message of ['获取任务已完成，正在核验本地 PDF。','本地 PDF 仍不可读，已停止自动核验。',
+  '本地 PDF 核验失败，请稍后重新核验。','重新核验 PDF'])assert.notEqual(t(message),message);
+});
+
+test('new acquisition states end verification and returning to ready retains the check budget', () => {
+ for(const state of ['failed','challenge_paused','unsupported_drm','not_configured','unavailable']){
+  const stopped=verifyPdf(ready,{acquisition:{state}});
+  assert.equal(stopped.phase,'idle');
+  assert.equal(stopped.receipt.state,state);
+  assert.equal(stopped.receipt.request_id,'request-7');
+  assert.equal(recheckPdf(stopped),stopped);
+ }
+ const queued=verifyPdf(ready,{acquisition:{state:'queued'}});
+ assert.equal(queued.phase,'polling');
+ const resumed=trackAcquisition({state:'ready'},queued);
+ assert.equal(resumed.receipt.request_id,'request-7');
+ assert.equal(verifyPdf(resumed,readable).phase,'confirmed');
+ assert.equal(verifyPdf(verifyPdf(resumed,missing),missing).phase,'exhausted');
 });
 
 test('CNKI admin queue exposes manual and batch actions through the CSRF-protected endpoint', () => {

@@ -1,4 +1,5 @@
 from contextlib import closing
+from unittest.mock import Mock
 
 import pytest
 from starlette.testclient import TestClient
@@ -9,6 +10,7 @@ from cirdc.web.fulltext import paper_passages, passages, run_fulltext_index, sea
 from cirdc.web.index import initialize, put_rows, save_meta
 from cirdc.web.resources import ResourceProviders
 from cirdc.web.settings import connect
+from cirdc.web.unified_search import unified_search
 
 BODY = ('<section id="sec1"><p>SECTION I.</p><h2 id="sec1-h">Introduction</h2>'
         '<p>The proposed converter partitions the conversion into a coarse SAR stage and a fine stage.</p>'
@@ -139,6 +141,29 @@ def test_term_search_requires_terms_in_one_passage_and_reports_every_hit(body_si
     assert search_body({'q': 'SAR ADC', 'year_to': '2024'})['total'] == 1
     top = search_body({'q': 'SAR ADC', 'view': 'top', 'k': '1'})
     assert len(top['items']) == 1 and top['total'] == 2 and top['items'][0]['position'] == 1
+
+
+@pytest.mark.parametrize('query,mode', [('oscillator', 'terms'), ('the design of a low noise oscillator', 'approximate')])
+def test_body_window_rrf_replays_partial_ieee_page(body_site, query, mode):
+    config, provider = body_site
+    provider.documents = {n: ('v1', '<p>Low noise oscillator design.</p>') for n in provider.states}
+    provider.states = dict.fromkeys(provider.documents, 'ready')
+    run_fulltext_index(config, once=True, providers=providers(provider))
+    cnki = Mock()
+    cnki.search.return_value = {'items': [{'paper_id': 1, 'year': 2021}], 'total': 1}
+    params = {'q': query, 'field': 'body', 'sources': 'ieee,cnki', 'limit': '2'}
+    pages = []
+    for size in (2, 2, 1):
+        page = unified_search(params, ieee_search=search_body, arxiv_catalog=None, cnki_catalog=cnki)
+        assert page['query']['match'] == mode
+        assert len(page['items']) == size and page['total'] == 5
+        pages.append([(it.get('number', it['source']), it['rrf_rank']) for it in page['items']])
+        params['cursor'] = page['next_cursor']
+        assert bool(params['cursor']) == (size == 2)
+    assert pages == [[('201', 1), ('cnki', 1)], [('202', 2), ('203', 3)], [('204', 4)]]
+    direct = {'q': query, 'limit': '2'}
+    with pytest.raises(ValueError, match='Invalid page cursor'):
+        search_body({**direct, 'year_from': '2022', 'cursor': search_body(direct)['next_cursor']})
 
 
 def test_paper_states_separate_no_body_not_indexed_and_disabled(body_site):

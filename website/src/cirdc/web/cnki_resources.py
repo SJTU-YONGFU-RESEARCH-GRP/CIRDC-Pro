@@ -64,9 +64,52 @@ class LocalBundleProvider:
     """
     identifier = "cnki-local"
 
-    def __init__(self, raw_root=None):
+    def __init__(self, raw_root=None, *, projection_path=None):
         self.root = Path(raw_root).expanduser().resolve() if raw_root else None
+        self.projection_path = (
+            Path(projection_path).expanduser().resolve()
+            if projection_path
+            else (self.root / "cnki-resources.sqlite" if self.root else None)
+        )
         self._validated_pdfs = {}
+
+    def projection_status(self):
+        from .cnki_resource_index import projection_status
+        return projection_status(self.root, projection_path=self.projection_path)
+
+    @contextmanager
+    def projection_uri(self):
+        from .cnki_resource_index import snapshot_uri
+        if self.projection_path is None or self.projection_path.is_symlink() or not self.projection_path.is_file():
+            yield None
+            return
+        with snapshot_uri(self.projection_path) as uri:
+            yield uri
+
+    def projected_summaries(self, papers):
+        from .cnki_resource_index import query_projected_summaries, summary_from_projection_row
+        paper_list = list(papers)
+        status = self.projection_status()
+        state = status["state"]
+        if state == "not_configured":
+            return {
+                p["cnki_id"]: summary_from_projection_row(str(p["paper_id"]), None, absent="not_configured")
+                for p in paper_list if p.get("cnki_id")
+            }
+        if state == "missing" and status.get("empty_library"):
+            return {
+                p["cnki_id"]: summary_from_projection_row(str(p["paper_id"]), None, absent="missing")
+                for p in paper_list if p.get("cnki_id")
+            }
+        if state in ("ready", "stale") and self.projection_path is not None:
+            return query_projected_summaries(self.projection_path, paper_list, absent="missing")
+        return None
+
+    def projected_ready_ids(self):
+        from .cnki_resource_index import query_projected_ready_ids
+        if self.projection_path is None or self.projection_path.is_symlink() or not self.projection_path.is_file():
+            return []
+        return query_projected_ready_ids(self.projection_path)
 
     @contextmanager
     def _open(self, relative):

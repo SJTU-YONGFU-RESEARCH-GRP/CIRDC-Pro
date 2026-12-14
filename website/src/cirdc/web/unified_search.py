@@ -130,7 +130,8 @@ def _fetch_ieee_window(
         first_params['cursor'] = cursor
     first = ieee_search(first_params)
     first_items = list(first.get('items') or [])
-    if skip > len(first_items):
+    # Totals-only responses have no page to validate an intra-page skip against.
+    if totals_mode != 'only' and skip > len(first_items):
         raise ValueError('invalid_cursor')
     unconsumed = first_items[skip:]
     # Track exact page boundaries so cursor advancement never duplicates or skips.
@@ -145,10 +146,12 @@ def _fetch_ieee_window(
 
     second_cursor = first.get('next_cursor')
     has_more_after_first = len(unconsumed) > need or second_cursor is not None
+    partial = bool(first.get('partial', False))
     if len(entries) < need and second_cursor and totals_mode != 'only':
         remaining = need - len(entries)
         second_params = {**base_params, 'limit': str(max(remaining, need)), 'totals': 'defer', 'cursor': second_cursor}
         second = ieee_search(second_params)
+        partial = partial or bool(second.get('partial', False))
         second_items = list(second.get('items') or [])
         for idx, item in enumerate(second_items[:remaining]):
             pos_in_page = idx + 1
@@ -164,11 +167,32 @@ def _fetch_ieee_window(
     return {
         'entries': entries,
         'total': first.get('total'),
-        'total_exact': first.get('total_exact', first.get('total') is not None),
+        'total_exact': bool(first.get('total_exact', first.get('total') is not None)),
+        'partial': partial,
         'has_more': has_more_after_second if len(entries) == need else False,
         'query': first.get('query'),
         'fulltext': first.get('fulltext'),
     }
+
+
+def _arxiv_items(
+    catalog: Any,
+    result: dict[str, Any],
+    include_dates: bool,
+    source_notes: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """Enrich SQLite hits without making them depend on the metadata database."""
+    items = list(result.get('items') or [])
+    if not include_dates or not items or not hasattr(catalog, 'with_submission_dates'):
+        return items
+    try:
+        return list(catalog.with_submission_dates(items))
+    except pymysql.MySQLError:
+        source_notes.append({'source': 'arxiv', 'code': 'submission_dates_unavailable'})
+        return [
+            {**item, 'submitted_at': None, 'submitted_at_source': None}
+            for item in items
+        ]
 
 
 def _fetch_arxiv_window(
@@ -184,6 +208,7 @@ def _fetch_arxiv_window(
     year_to: str,
     totals_mode: str,
     include_dates: bool,
+    source_notes: list[dict[str, str]],
     offset: int,
     need: int,
 ) -> dict[str, Any]:
@@ -211,7 +236,7 @@ def _fetch_arxiv_window(
             raw['offset'] = offset
             cursor = base64.urlsafe_b64encode(json.dumps(raw).encode('utf-8')).decode('ascii')
         else:
-            return {'entries': [], 'total': 0 if arxiv_totals != 'defer' else None, 'total_exact': True, 'has_more': False}
+            return {'entries': [], 'total': 0 if arxiv_totals != 'defer' else None, 'total_exact': True, 'partial': False, 'has_more': False}
 
     result = arxiv_catalog.search(
         query,
@@ -227,14 +252,13 @@ def _fetch_arxiv_window(
         year_to=year_to,
         totals=arxiv_totals,
     )
-    items = list(result.get('items') or [])
-    if include_dates and items and hasattr(arxiv_catalog, 'with_submission_dates'):
-        items = list(arxiv_catalog.with_submission_dates(items))
+    items = _arxiv_items(arxiv_catalog, result, include_dates, source_notes)
     entries = [(item, offset + idx + 1) for idx, item in enumerate(items[:need])]
     return {
         'entries': entries,
         'total': result.get('total'),
         'total_exact': bool(result.get('total_exact', result.get('total') is not None)),
+        'partial': bool(result.get('partial', False)),
         'has_more': result.get('next_cursor') is not None,
         'query': result.get('query'),
     }
@@ -252,7 +276,7 @@ def _english_concepts(query: str) -> str:
 
 def _fetch_cnki_window(catalog, params, query, field, sort, view, top_k, terms, low, high, totals_mode, cursor, skip, need):
     if high is not None and high < 1950:
-        return {'entries': [], 'total': None if totals_mode == 'defer' else 0, 'total_exact': True, 'has_more': False}
+        return {'entries': [], 'total': None if totals_mode == 'defer' else 0, 'total_exact': True, 'partial': False, 'has_more': False}
     def search(values):
         return catalog.search(query, limit=int(values['limit']), cursor=values.get('cursor'),
             field='author' if field == 'authors' else field, sort=sort, view='top' if view == 'top' else '',
@@ -309,7 +333,8 @@ def _verified_ieee_items(result, kind, normalized):
     return [item for item in items if normalize_doi(item.get('doi')) == normalized]
 
 
-def _identifier_fallback(params, query, field, terms, selected, include_dates, ieee_search, arxiv_catalog, cnki_catalog):
+def _identifier_fallback(params, query, field, terms, selected, include_dates, ieee_search, arxiv_catalog, cnki_catalog,
+                         source_notes):
     kind, normalized, targets = _identifier_targets(query, field)
     if not kind:
         return [], {}, None, None
@@ -333,9 +358,10 @@ def _identifier_fallback(params, query, field, terms, selected, include_dates, i
                 if catalog is None or source not in targets:
                     continue
                 result = catalog.search(query, limit=5, view='', totals='', **options)
-                found = result.get('items') or []
-                if source == 'arxiv' and found and include_dates and hasattr(catalog, 'with_submission_dates'):
-                    found = catalog.with_submission_dates(found)
+                if source == 'arxiv':
+                    found = _arxiv_items(catalog, result, include_dates, source_notes)
+                else:
+                    found = result.get('items') or []
         except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
             # The regular search retains its source status if this optional probe fails.
             continue
@@ -460,10 +486,26 @@ def unified_search(
         'arxiv_offset': 0,
         'arxiv_consumed': 0,
         'arxiv_done': False,
+        'errored_sources': [],
+        'partial_sources': [],
     }
     raw_cursor = params.get('cursor')
     if raw_cursor:
         decoded = _decode_cursor(str(raw_cursor), fingerprint)
+        raw_errored = decoded.get('er', [])
+        if raw_errored is None:
+            raw_errored = []
+        if not isinstance(raw_errored, list) or any(
+            not isinstance(name, str) or name not in VALID_SOURCES for name in raw_errored
+        ):
+            raise ValueError('invalid_cursor')
+        raw_partial = decoded.get('pt', [])
+        if raw_partial is None:
+            raw_partial = []
+        if not isinstance(raw_partial, list) or any(
+            not isinstance(name, str) or name not in VALID_SOURCES for name in raw_partial
+        ):
+            raise ValueError('invalid_cursor')
         cursor_state.update({
             'ieee_cursor': decoded.get('ic'),
             'ieee_skip': int(decoded.get('is', 0)),
@@ -474,22 +516,37 @@ def unified_search(
             'arxiv_offset': int(decoded.get('ao', 0)),
             'arxiv_consumed': int(decoded.get('an', 0)),
             'arxiv_done': bool(decoded.get('ad', False)),
+            'errored_sources': list(dict.fromkeys(raw_errored)),
+            'partial_sources': list(dict.fromkeys(raw_partial)),
         })
         if any(cursor_state[key] < 0 for key in ('ieee_skip', 'arxiv_offset', 'cnki_skip', 'cnki_consumed', 'ieee_consumed', 'arxiv_consumed')):
             raise ValueError('invalid_cursor')
 
+    def _source_defaults(enabled: bool, is_selected: bool) -> dict[str, Any]:
+        return {
+            'enabled': enabled,
+            'selected': is_selected,
+            'status': 'not_selected',
+            'state': 'not_selected',
+            'total': None,
+            'total_exact': False,
+            'exhausted': False,
+            'partial': False,
+            'retryable': False,
+        }
+
     source_notes: list[dict[str, str]] = []
     sources_info: dict[str, dict[str, Any]] = {
-        'ieee': {'enabled': True, 'selected': 'ieee' in selected, 'status': 'not_selected', 'total': None, 'total_exact': False},
-        'arxiv': {'enabled': arxiv_catalog is not None, 'selected': 'arxiv' in selected, 'status': 'not_selected', 'total': None, 'total_exact': False},
+        'ieee': _source_defaults(True, 'ieee' in selected),
+        'arxiv': _source_defaults(arxiv_catalog is not None, 'arxiv' in selected),
     }
 
     if cnki_catalog is not None:
-        sources_info['cnki'] = {'enabled': True, 'selected': 'cnki' in selected, 'status': 'not_selected', 'total': None, 'total_exact': False}
+        sources_info['cnki'] = _source_defaults(True, 'cnki' in selected)
     run_cnki = 'cnki' in selected
     if run_cnki and field not in CNKI_FIELDS:
         run_cnki = False
-        sources_info['cnki']['status'] = 'skipped_field'
+        sources_info['cnki'].update({'status': 'skipped_field', 'state': 'skipped_field'})
         source_notes.append({'source': 'cnki', 'code': 'field_not_supported', 'field': field})
 
     run_ieee = 'ieee' in selected
@@ -497,16 +554,16 @@ def unified_search(
 
     if run_ieee and field not in IEEE_FIELDS:
         run_ieee = False
-        sources_info['ieee']['status'] = 'skipped_field'
+        sources_info['ieee'].update({'status': 'skipped_field', 'state': 'skipped_field'})
         source_notes.append({'source': 'ieee', 'code': 'field_not_supported', 'field': field})
 
     if run_arxiv and arxiv_catalog is None:
         run_arxiv = False
-        sources_info['arxiv']['status'] = 'unconfigured'
+        sources_info['arxiv'].update({'status': 'unconfigured', 'state': 'unconfigured'})
         source_notes.append({'source': 'arxiv', 'code': 'source_unconfigured'})
     elif run_arxiv and field not in ARXIV_FIELDS:
         run_arxiv = False
-        sources_info['arxiv']['status'] = 'skipped_field'
+        sources_info['arxiv'].update({'status': 'skipped_field', 'state': 'skipped_field'})
         source_notes.append({'source': 'arxiv', 'code': 'field_not_supported', 'field': field})
 
     ieee_window: dict[str, Any] | None = None
@@ -514,11 +571,45 @@ def unified_search(
     errors: dict[str, str] = {}
     attempted = 0
 
+    def _mark_temporary_error(name: str) -> None:
+        errors[name] = 'search_busy'
+        sources_info[name].update({
+            'status': 'error',
+            'state': 'temporary_error',
+            'error': 'search_busy',
+            'total': None,
+            'total_exact': False,
+            'exhausted': False,
+            'partial': False,
+            'retryable': True,
+        })
+
+    def _mark_ok(name: str, window: dict[str, Any]) -> None:
+        is_partial = bool(window.get('partial', False))
+        sources_info[name].update({
+            'status': 'ok',
+            'state': 'ok',
+            'total': window['total'],
+            'total_exact': bool(window['total_exact']) and not is_partial,
+            'exhausted': False,
+            'partial': is_partial,
+            'retryable': False,
+        })
+
+    previously_partial = set(cursor_state['partial_sources'])
+
     if run_ieee:
         if cursor_state['ieee_done'] and totals_mode != 'only':
+            was_partial = 'ieee' in previously_partial
             done_total = None if totals_mode == 'defer' else cursor_state['ieee_consumed']
-            ieee_window = {'entries': [], 'total': done_total, 'total_exact': done_total is not None, 'has_more': False}
-            sources_info['ieee'].update({'status': 'ok', 'total': done_total, 'total_exact': done_total is not None})
+            ieee_window = {
+                'entries': [],
+                'total': done_total,
+                'total_exact': (done_total is not None) and (not was_partial),
+                'partial': was_partial,
+                'has_more': False,
+            }
+            _mark_ok('ieee', ieee_window)
         else:
             attempted += 1
             ieee_params: dict[str, Any] = {
@@ -543,29 +634,31 @@ def unified_search(
                     limit,
                     totals_mode,
                 )
-                sources_info['ieee'].update({
-                    'status': 'ok',
-                    'total': ieee_window['total'],
-                    'total_exact': bool(ieee_window['total_exact']),
-                })
+                _mark_ok('ieee', ieee_window)
             except ValueError:
                 raise
             except (sqlite3.Error, OSError, RuntimeError):
-                errors['ieee'] = 'search_busy'
-                sources_info['ieee'].update({'status': 'error', 'error': 'search_busy', 'total': None, 'total_exact': False})
+                _mark_temporary_error('ieee')
 
     if run_arxiv:
         if cursor_state['arxiv_done'] and totals_mode != 'only':
+            was_partial = 'arxiv' in previously_partial
             done_total = None if totals_mode == 'defer' else cursor_state['arxiv_consumed']
-            arxiv_window = {'entries': [], 'total': done_total, 'total_exact': done_total is not None, 'has_more': False}
-            sources_info['arxiv'].update({'status': 'ok', 'total': done_total, 'total_exact': done_total is not None})
+            arxiv_window = {
+                'entries': [],
+                'total': done_total,
+                'total_exact': (done_total is not None) and (not was_partial),
+                'partial': was_partial,
+                'has_more': False,
+            }
+            _mark_ok('arxiv', arxiv_window)
         else:
             attempted += 1
             arxiv_low = str(max(low, 1991)) if low is not None else ''
             arxiv_high = str(high) if high is not None else ''
             if high is not None and high < 1991:
-                arxiv_window = {'entries': [], 'total': 0 if totals_mode != 'defer' else None, 'total_exact': True, 'has_more': False}
-                sources_info['arxiv'].update({'status': 'ok', 'total': arxiv_window['total'], 'total_exact': True})
+                arxiv_window = {'entries': [], 'total': 0 if totals_mode != 'defer' else None, 'total_exact': True, 'partial': False, 'has_more': False}
+                _mark_ok('arxiv', arxiv_window)
             else:
                 try:
                     arxiv_window = _fetch_arxiv_window(
@@ -581,41 +674,43 @@ def unified_search(
                         year_to=arxiv_high,
                         totals_mode=totals_mode,
                         include_dates=include_dates,
+                        source_notes=source_notes,
                         offset=cursor_state['arxiv_offset'],
                         need=limit,
                     )
-                    sources_info['arxiv'].update({
-                        'status': 'ok',
-                        'total': arxiv_window['total'],
-                        'total_exact': bool(arxiv_window['total_exact']),
-                    })
+                    _mark_ok('arxiv', arxiv_window)
                 except ValueError:
                     raise
-                except (sqlite3.Error, OSError, RuntimeError):
-                    errors['arxiv'] = 'search_busy'
-                    sources_info['arxiv'].update({'status': 'error', 'error': 'search_busy', 'total': None, 'total_exact': False})
+                except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
+                    _mark_temporary_error('arxiv')
 
     cnki_window = None
     if run_cnki:
         if cursor_state['cnki_done'] and totals_mode != 'only':
+            was_partial = 'cnki' in previously_partial
             done_total = None if totals_mode == 'defer' else cursor_state['cnki_consumed']
-            cnki_window = {'entries': [], 'total': done_total, 'total_exact': done_total is not None, 'has_more': False}
+            cnki_window = {
+                'entries': [],
+                'total': done_total,
+                'total_exact': (done_total is not None) and (not was_partial),
+                'partial': was_partial,
+                'has_more': False,
+            }
         else:
             attempted += 1
             try:
                 cnki_window = _fetch_cnki_window(cnki_catalog, params, query, field, sort, normalized_view, top_k,
                     terms, low, high, totals_mode, cursor_state['cnki_cursor'], cursor_state['cnki_skip'], limit)
             except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
-                errors['cnki'] = 'search_busy'
-                sources_info['cnki'].update({'status': 'error', 'error': 'search_busy'})
+                _mark_temporary_error('cnki')
         if cnki_window is not None:
-            sources_info['cnki'].update({'status': 'ok', 'total': cnki_window['total'], 'total_exact': bool(cnki_window['total_exact'])})
+            _mark_ok('cnki', cnki_window)
 
     windows = {'ieee': ieee_window, 'arxiv': arxiv_window, 'cnki': cnki_window}
     entries = {name: (window or {}).get('entries', []) for name, window in windows.items()}
     positions = dict.fromkeys(windows, 0)
     consumed = {name: cursor_state[name + '_consumed'] for name in windows}
-    done = {name: cursor_state[name + '_done'] or windows[name] is None for name in windows}
+    exhausted = {name: cursor_state[name + '_done'] for name in windows}
     boundaries = {'ieee': (cursor_state['ieee_cursor'], cursor_state['ieee_skip']),
                   'cnki': (cursor_state['cnki_cursor'], cursor_state['cnki_skip'])}
     arxiv_offset = cursor_state['arxiv_offset']
@@ -648,48 +743,84 @@ def unified_search(
                 arxiv_offset = entry[1]
             else:
                 boundaries[name] = entry[1:3]
-                done[name] = entry[3]
-    for name, window in windows.items():
-        if window is not None:
-            done[name] = positions[name] == len(entries[name]) and not window['has_more']
+                exhausted[name] = entry[3]
+
+    previously_errored = set(cursor_state['errored_sources'])
+    for name in VALID_SOURCES:
+        window = windows[name]
+        if window is None:
+            continue
+        if totals_mode != 'only':
+            exhausted[name] = cursor_state[name + '_done'] or (
+                positions[name] == len(entries[name]) and not window['has_more']
+            )
+        info = sources_info[name]
+        info['exhausted'] = exhausted[name]
+        info['state'] = 'exhausted' if exhausted[name] else 'ok'
+        if info.get('partial'):
+            source_notes.append({'source': name, 'code': 'source_partial'})
+        if name in previously_errored:
+            info['recovered'] = True
+            source_notes.append({'source': name, 'code': 'source_recovered_mid_pagination'})
+
     has_more = normalized_view != 'top' and totals_mode != 'only' and any(
-        name in selected and name not in errors and not done[name] for name in windows)
-    next_cursor = _encode_cursor({
+        name in selected and name not in errors and windows[name] is not None and not exhausted[name]
+        for name in windows
+    )
+    cursor_payload: dict[str, Any] = {
         'q': fingerprint, 'ic': boundaries['ieee'][0], 'is': boundaries['ieee'][1],
-        'in': consumed['ieee'] + positions['ieee'], 'id': done['ieee'],
-        'ao': arxiv_offset, 'an': consumed['arxiv'] + positions['arxiv'], 'ad': done['arxiv'],
+        'in': consumed['ieee'] + positions['ieee'], 'id': exhausted['ieee'],
+        'ao': arxiv_offset, 'an': consumed['arxiv'] + positions['arxiv'], 'ad': exhausted['arxiv'],
         'cc': boundaries['cnki'][0], 'cs': boundaries['cnki'][1],
-        'cn': consumed['cnki'] + positions['cnki'], 'cd': done['cnki'],
-    }) if has_more else None
+        'cn': consumed['cnki'] + positions['cnki'], 'cd': exhausted['cnki'],
+    }
+    if errors:
+        cursor_payload['er'] = [name for name in VALID_SOURCES if name in errors]
+    partial_sources = [name for name in VALID_SOURCES if sources_info.get(name, {}).get('partial')]
+    if partial_sources:
+        cursor_payload['pt'] = partial_sources
+    next_cursor = _encode_cursor(cursor_payload) if has_more else None
 
     active_ok_totals = [
         info['total']
         for name, info in sources_info.items()
         if info['status'] == 'ok'
     ]
-    partial = bool(errors)
-    if partial or totals_mode == 'defer' or any(t is None for t in active_ok_totals):
+    has_downstream_partial = any(info.get('partial') for info in sources_info.values())
+    partial = bool(errors) or has_downstream_partial
+    if errors or totals_mode == 'defer' or any(t is None for t in active_ok_totals):
         combined_total = None
         total_exact = False
     else:
         combined_total = sum(int(t) for t in active_ok_totals)
-        total_exact = all(info['total_exact'] for info in sources_info.values() if info['status'] == 'ok')
+        total_exact = (not has_downstream_partial) and all(
+            info['total_exact'] for info in sources_info.values() if info['status'] == 'ok'
+        )
 
     explanation = (ieee_window or {}).get('query') or (arxiv_window or {}).get('query') or (cnki_window or {}).get('query')
     identifier_fallback = None
     no_matches = (not partial and combined_total == 0) if totals_mode == 'only' else not merged_items
     if not raw_cursor and no_matches:
+        # An unfiltered identifier probe must not mask a failed arXiv query.
         fallback_items, matches, fallback_query, identifier_fallback = _identifier_fallback(
-            params, query, field, terms, selected, include_dates, ieee_search, arxiv_catalog, cnki_catalog)
+            params, query, field, terms, selected, include_dates, ieee_search,
+            None if 'arxiv' in errors else arxiv_catalog, cnki_catalog, source_notes)
         if identifier_fallback:
             merged_items = [] if totals_mode == 'only' else fallback_items
             combined_total, total_exact, next_cursor = len(fallback_items), True, None
             explanation = fallback_query or explanation
             for source, total in matches.items():
-                sources_info[source].update(status='ok', total=total, total_exact=True)
+                sources_info[source].update(
+                    status='ok', state='exhausted', total=total, total_exact=True,
+                    exhausted=True, partial=False, retryable=False,
+                )
                 sources_info[source].pop('error', None)
                 errors.pop(source, None)
-            partial = bool(errors)
+            source_notes = [
+                note for note in source_notes
+                if not (note.get('code') == 'source_partial' and note.get('source') in matches)
+            ]
+            partial = bool(errors) or any(info.get('partial') for info in sources_info.values())
     if not identifier_fallback and attempted > 0 and len(errors) == attempted:
         raise UnifiedSearchUnavailable('all_sources_unavailable')
 

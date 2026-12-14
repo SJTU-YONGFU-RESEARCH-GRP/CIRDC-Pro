@@ -247,7 +247,8 @@ class Store:
         rows = self.execute('SELECT status,COUNT(*) AS n FROM tasks WHERE run_id=%s GROUP BY status', (run_id,))
         result = {row['status']: row['n'] for row in rows}
         result['total'] = sum(result.values())
-        result['exports_pending'] = self.execute("SELECT COUNT(*) AS n FROM exports WHERE run_id=%s AND status='pending'", (run_id,))[0]['n']
+        result['exports_pending'] = self.execute("SELECT COUNT(*) AS n FROM exports WHERE run_id=%s "
+                                                 "AND status IN ('dirty','pending')", (run_id,))[0]['n']
         return result
 
     def stage_export(self, run_id, relative, value):

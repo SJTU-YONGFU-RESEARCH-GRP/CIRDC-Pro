@@ -4,6 +4,7 @@ import CnkiNativeBadges from './CnkiNativeBadges';
 import CnkiMetadataTable from './CnkiMetadataTable';
 import CnkiTrackBadges from './CnkiTrackBadges';
 import {cnkiCitationRecord,cnkiAdvisorHref,cnkiDocumentResponse,type CnkiThesis} from './cnkiCitations';
+import {hasLocalPdf,recheckPdf,trackAcquisition,verifyPdf,type Acquisition,type Tracking} from './cnkiAcquisition';
 import {t,useLanguage} from './i18n';
 import ScientificTitle from './ScientificTitle';
 import AbstractText from './AbstractText';
@@ -28,23 +29,16 @@ const documentFetcher=async(path:string)=>cnkiDocumentResponse(await api(path));
 
 const CitationDialog=lazy(()=>import('./CitationDialog'));
 
-type Acquisition={
- state:string;
- request_id?:string|null;
- retry_after?:number|null;
- retry_after_seconds?:number|null;
- next_action?:string|null;
- queue_position?:number|null;
- monitor?:boolean;
-};
-const activeAcquisition=new Set(['queued','downloading','staged','converting']);
-function acquisitionLabel(state:string){
+function acquisitionLabel(state:string,phase?:Tracking['phase']){
  switch(state){
   case 'queued':return t('全文等待获取');
   case 'downloading':return t('正在获取全文');
   case 'staged':return t('全文已接收，等待转换');
   case 'converting':return t('正在转换全文');
-  case 'ready':return t('全文已就绪');
+  case 'ready':
+   if(phase==='error')return t('本地 PDF 核验失败，请稍后重新核验。');
+   if(phase==='exhausted')return t('本地 PDF 仍不可读，已停止自动核验。');
+   return t('获取任务已完成，正在核验本地 PDF。');
   case 'challenge_paused':return t('知网验证挂起，请联系管理员');
   case 'unsupported_drm':return t('文件受 DRM 保护，无法转换');
   case 'unavailable':return t('全文暂不可获取');
@@ -236,8 +230,9 @@ function CnkiDetail(){
  useFavoriteStates(paperId?[{source:'cnki',paperId}]:[],!!useAccount().user);
  const [paper,setPaper]=useState<DetailThesis|null>(null);
  const base='/api/cnki/papers/'+paperId;
- const pdfReady=paper?.resources?.resources?.pdf?.state==='ready';
- const [acquisition,setAcquisition]=useState<Acquisition|null>(null);
+ const pdfReady=hasLocalPdf(paper);
+ const [tracking,setTracking]=useState<Tracking|null>(null);
+ const acquisition=tracking?.receipt;
  const [submitting,setSubmitting]=useState(false);
  const [hash,setHash]=useState(()=>location.hash);
  const pdfPage=/^#pdf-reader&page=([1-9][0-9]*)$/.exec(hash)?.[1];
@@ -259,9 +254,13 @@ function CnkiDetail(){
  useEffect(()=>{
   let active=true;
   setError('');
-  setPaper(null);setAcquisition(null);
+  setPaper(null);setTracking(null);
   void api(base)
-   .then(v=>{if(active){setPaper(v.paper);setAcquisition(v.paper.resources?.resources?.pdf?.state==='ready'?null:v.paper.acquisition||null);}})
+   .then(v=>{
+    if(!active)return;
+    setPaper(v.paper);
+    if(!hasLocalPdf(v.paper)&&v.paper.acquisition)setTracking(trackAcquisition(v.paper.acquisition));
+   })
    .catch(e=>{if(active)setError((e as Error).message);});
   return()=>{active=false;};
  },[base]);
@@ -273,65 +272,78 @@ function CnkiDetail(){
 
  const acquisitionState=acquisition?.state||'not_fetched';
  const requestId=acquisition?.request_id;
- const polling=activeAcquisition.has(acquisitionState)||acquisition?.monitor===true;
+ const polling=tracking?.phase==='polling';
+ const checking=tracking?.phase==='checking'||tracking?.phase==='manual';
+ const actionDisabled=submitting||polling||checking||acquisitionState==='unsupported_drm';
  const delay=Math.max(2,Math.min(10,acquisition?.retry_after_seconds||acquisition?.retry_after||5))*1000;
 
  useEffect(()=>{
-  if(pdfReady||!paperId||(!polling&&acquisitionState!=='ready'))return;
-  const controller=new AbortController();
-  let timer:number|undefined,inFlight=false;
-  function schedule(wait:number){
-   if(!document.hidden&&!controller.signal.aborted&&!inFlight)timer=window.setTimeout(()=>void poll(),wait);
+  if(pdfReady||!paperId||!tracking||(!polling&&!checking))return;
+  const current=tracking;
+  let controller:AbortController|undefined,timer:number|undefined;
+  function cancel(){
+   window.clearTimeout(timer);
+   controller?.abort();
   }
   async function poll(){
-   if(document.hidden||controller.signal.aborted||inFlight)return;
-   inFlight=true;
+   if(document.hidden)return;
+   const request=new AbortController();
+   controller=request;
+   const {signal}=request;
+   if(checking)timer=window.setTimeout(()=>{
+    request.abort();
+    setTracking(verifyPdf(current,null));
+   },12000);
    try{
-    if(acquisitionState==='ready'){
-     const value=await api(base,'GET',undefined,controller.signal);
-     if(!controller.signal.aborted)setPaper(value.paper);
+    if(checking){
+     const value=await api(base,'GET',undefined,signal);
+     if(signal.aborted)return;
+     if(value?.paper)setPaper(value.paper);
+     setTracking(verifyPdf(current,value?.paper??null));
     }else{
      const url=requestId?'/api/cnki/requests/'+encodeURIComponent(requestId):base+'/resources';
-     const value=await api(url,'GET',undefined,controller.signal);
-     if(!controller.signal.aborted){
-      const result:Acquisition=requestId?value:value.acquisition;
-      if(result.state==='unavailable'&&result.next_action==='wait'){
-       setAcquisition({...result,request_id:requestId,monitor:true});
-      }else{
-       setAcquisition(result);
-      }
-     }
+     const value=await api(url,'GET',undefined,signal);
+     if(signal.aborted)return;
+     const result:Acquisition=requestId?value:value.acquisition;
+     setTracking(trackAcquisition(result,current));
     }
    }catch(error){
-    if(!controller.signal.aborted&&acquisitionState!=='ready'){
-     const failure=acquisitionFailure(error);
-     setAcquisition({...failure,request_id:requestId,monitor:failure.next_action==='wait'});
+    if(signal.aborted)return;
+    const failure=acquisitionFailure(error);
+    if(checking){
+     const detail=failure.state==='ready'?null:{acquisition:failure};
+     setTracking(verifyPdf(current,detail));
+    }else{
+     setTracking(trackAcquisition(failure,current));
     }
    }finally{
-    inFlight=false;
-    if(acquisitionState==='ready')schedule(delay);
+    if(!signal.aborted)window.clearTimeout(timer);
    }
   }
   function onVisibility(){
-   window.clearTimeout(timer);
-   schedule(delay);
+   cancel();
+   const immediate=checking&&(current.checks===0||current.phase==='manual');
+   if(!document.hidden)timer=window.setTimeout(()=>void poll(),immediate?0:delay);
   }
   document.addEventListener('visibilitychange',onVisibility);
-  schedule(acquisitionState==='ready'?0:delay);
+  onVisibility();
   return()=>{
-   controller.abort();
-   window.clearTimeout(timer);
+   cancel();
    document.removeEventListener('visibilitychange',onVisibility);
   };
- },[base,paperId,pdfReady,polling,acquisitionState,requestId,delay,acquisition]);
+ },[base,paperId,pdfReady,polling,checking,requestId,delay,tracking]);
 
- async function ensureFulltext(){
-  if(submitting||polling)return;
+ async function handleFulltext(){
+  if(actionDisabled||pdfReady)return;
+  if(tracking&&acquisitionState==='ready'){
+   setTracking(recheckPdf(tracking));
+   return;
+  }
   setSubmitting(true);
   try{
-   setAcquisition(await api(base+'/resources/ensure','POST',{retry:acquisitionState==='failed'}));
+   setTracking(trackAcquisition(await api(base+'/resources/ensure','POST',{retry:acquisitionState==='failed'})));
   }catch(error){
-   setAcquisition(acquisitionFailure(error));
+   setTracking(trackAcquisition(acquisitionFailure(error)));
   }finally{
    setSubmitting(false);
   }
@@ -375,13 +387,12 @@ function CnkiDetail(){
      <button type="button" className="detail-citation-trigger" aria-label={t('获取引用格式：')+paper.title} onClick={()=>setCitationOpen(true)}><Icon name="quote"/>{t('引用')}</button>
      <FavoriteButton target={{source:'cnki',paperId:String(paper.paper_id)}} title={paper.title} detail/>
      {pdfReady?<PaperPdfLink href={base+'/pdf/reader'}/>:<button type="button" className="primary"
-      aria-disabled={submitting||polling||['ready','unsupported_drm'].includes(acquisitionState)}
-      onClick={()=>{if(!['ready','unsupported_drm'].includes(acquisitionState))void ensureFulltext();}}>
-      <Icon name="file"/>{acquisitionState==='failed'?t('重试获取全文'):t('获取全文 (PDF / CAJ)')}</button>}
+      aria-disabled={actionDisabled} onClick={()=>void handleFulltext()}>
+      <Icon name="file"/>{acquisitionState==='ready'?t('重新核验 PDF'):acquisitionState==='failed'?t('重试获取全文'):t('获取全文 (PDF / CAJ)')}</button>}
      {externalHref&&<PaperSourceLink href={externalHref} label={t('知网原文页')}/>}
     </div></div>
     <div className="cnki-acquisition-status" role="status" aria-live="polite">
-     {pdfReady?(acquisitionState==='ready'?t('全文已就绪'):''):acquisitionLabel(acquisitionState)}
+     {pdfReady?(tracking?.phase==='confirmed'?t('全文已就绪'):''):acquisitionLabel(acquisitionState,tracking?.phase)}
      {!pdfReady&&acquisitionState==='queued'&&acquisition?.queue_position
       ?' · '+t('排队位置 {position}',{position:acquisition.queue_position}):null}
     </div>

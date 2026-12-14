@@ -7,7 +7,9 @@ from pathlib import Path
 from . import export, index, references, shards
 from .importers import iter_records
 from .layout import metadata_root
-from .model import PaperIdentityError, checksum, encode, merge_document, normalize, split_list
+from .model import (
+    PaperIdentityError, checksum, clean_text, encode, merge_document, normalize, normalize_doi, split_list,
+)
 from .store import LocalStore
 
 
@@ -213,6 +215,15 @@ def sync_mysql(store, *, reindex=True, publish_jsonl=True):
         raise
 
 
+def rebuild_index_mysql(store):
+    """Serialize manual rebuilds with sync and enrich through index job completion."""
+    with shards.writer_lock(store.config):
+        with store.transaction():
+            store.query('UPDATE papers SET index_dirty=1')
+        job_id = store.create_job('index', {'rebuild': True})
+        return index.build(store, job_id)
+
+
 def seed_shards_local(config, preset='ic-core', *, page_size=50, sync=True):
     result = shards.seed_preset(config, preset, page_size=page_size)
     return {**result, **sync_local(config)} if sync else result
@@ -303,6 +314,26 @@ def _load_patches(payload):
     return patches
 
 
+def _validate_enrich_identity(store, paper, document):
+    """Check the normalized candidate before accepting any evidence from the batch."""
+    # Resolve aliases first so an already claimed identifier reports both owners.
+    matched = store.find_document(document)
+    if not matched or matched['id'] != paper['id']:
+        ids = (paper['id'], matched['id']) if matched else (paper['id'],)
+        raise PaperIdentityError('enrich_identity_conflict', paper_ids=ids)
+
+    # The pinned cnki_id also matches when a replacement DOI or KNS name is unclaimed.
+    previous = paper['document']
+    old_doi = normalize_doi(previous.get('doi'))
+    old_kns = clean_text(previous.get('kns_filename')).lower()
+    for existing, incoming in (
+        (old_doi, document.get('doi')),
+        (old_kns, document.get('kns_filename')),
+    ):
+        if existing and incoming and existing != incoming:
+            raise PaperIdentityError('enrich_identity_conflict', paper_ids=(paper['id'],))
+
+
 def _enrich(store, source):
     payload = Path(source).read_bytes()
     patches = _load_patches(payload)
@@ -343,10 +374,7 @@ def _enrich(store, source):
                 raw['abstract_state'] = fields['abstract_state']
         ref = f'metadata/.evidence/enrich/{paper["id"]}/{digest[:12]}_patch.json'
         item = normalize(raw, source='enrich', raw_ref=ref, raw_hash=digest)
-        matched = store.find_document(item['document'])
-        if not matched or matched['id'] != paper['id']:
-            ids = (paper['id'], matched['id']) if matched else (paper['id'],)
-            raise PaperIdentityError('enrich_identity_conflict', paper_ids=ids)
+        _validate_enrich_identity(store, paper, item['document'])
         prepared.append(item)
     for item in prepared:
         path = shards.safe_path(store.config, item['raw_ref'])

@@ -2,7 +2,7 @@ from datetime import datetime
 import os
 from . import __version__
 from .config import Config
-from .engine import Service
+from .engine import IncompatibleJobError, Service
 from .provider import IEEE
 from .store import Store, BusyError, MIGRATION_VERSION
 from .provider import UpstreamError
@@ -48,7 +48,11 @@ def _invoke(action, config=None, **params):
     if action == 'doctor':
         return doctor(config, params.get('network', False))
     if action in ("update","resume","retry") and config.web.get("maintenance",{}).get("enabled"):
-        raise ValueError("Maintenance is managed by the coordinator; use the collection panel")
+        raise IncompatibleJobError(
+            'coordinator_managed',
+            'Maintenance is managed by the coordinator; use the collection panel',
+            owner='coordinator',
+        )
     store = Store(config)
     try:
         if action == 'db-init':
@@ -81,5 +85,8 @@ def invoke(action, config=None, **params):
     except Exception as error:
         message = str(error) if isinstance(error, (BusyError, UpstreamError, ValueError)) else (
             'Operation failed. Run cirdc doctor and inspect the task state.')
-        return result({'status': 'error', 'error_type': type(error).__name__,
-                       'code': getattr(error, 'code', 'operation_failed'), 'message': message})
+        payload = {'status': 'error', 'error_type': type(error).__name__,
+                   'code': getattr(error, 'code', 'operation_failed'), 'message': message}
+        if hasattr(error, 'owner'):
+            payload['owner'] = error.owner
+        return result(payload)

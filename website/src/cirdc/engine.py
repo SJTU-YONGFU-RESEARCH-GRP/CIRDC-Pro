@@ -11,6 +11,43 @@ from .provider import IEEE, UpstreamError
 from .store import Store, BusyError
 
 
+SUPPORTED_STAGES = frozenset({'all', 'catalog', 'metadata', 'enrich'})
+SUPPORTED_TASK_KINDS = frozenset({'import', 'catalog', 'fetch', 'enrich'})
+SUPPORTED_PARAMS = frozenset({'stage', 'publication', 'year', 'max_tasks', 'skip_import', 'skip_catalog', 'workers'})
+REPAIR_PARAMS = frozenset({
+    'article_list', 'refresh_existing', 'selection_digest',
+    'selected_articles', 'manifest', 'manifests', 'packets', 'parts',
+})
+ROOT_ENGINE_PARAMS = frozenset({'early_access_refresh', 'cooperative_writes', 'verify_all'})
+RELATION_STAGES = frozenset({'references', 'citations', 'patent_citations'})
+
+
+class IncompatibleJobError(ValueError):
+    def __init__(self, code, message, owner='root_engine'):
+        super().__init__(message)
+        self.code = code
+        self.owner = owner
+
+
+def _compat(executable, owner, code, reason=''):
+    return {'executable': executable, 'owner': owner, 'code': code, 'reason': reason}
+
+
+def _completion_outcome(counts):
+    unfinished = []
+    if counts.get('pending'):
+        unfinished.append(f"{counts['pending']} pending task(s)")
+    if counts.get('running'):
+        unfinished.append(f"{counts['running']} running task(s)")
+    if counts.get('exports_pending'):
+        unfinished.append(f"{counts['exports_pending']} pending export(s)")
+    if unfinished:
+        return 'blocked', 'unfinished_work: cannot mark job completed with ' + ', '.join(unfinished)
+    if any(counts.get(s) for s in ('failed', 'blocked', 'deferred')):
+        return 'partial', ''
+    return 'completed', ''
+
+
 class FutureYearPending(UpstreamError):
     def __init__(self, kind, year):
         super().__init__('future_year_pending', 'The future publication year currently has no indexed records')
@@ -79,29 +116,179 @@ class Service:
                 os.kill(run['pid'], 0)
             except ProcessLookupError:
                 run['observed_status'] = 'interrupted'
+        compatibility = self.assess_run_compatibility(run=run, run_id=run_id)
+        run['compatibility'] = compatibility
+        run['actions'] = self._run_actions(compatibility, run)
         return run
 
-    def require_ordinary_scope(self,params):
-        if params.get("stage","all") not in ("all","catalog","metadata","enrich") or params.get("mode"):
-            raise ValueError("Relationship tasks require the coordinator queue; the ordinary worker cannot resume them")
-        if self.config.web.get("maintenance",{}).get("enabled"):
-            raise ValueError("Maintenance is managed by the coordinator; use the collection panel")
+    @staticmethod
+    def _run_actions(compatibility, run=None):
+        if not compatibility['executable']:
+            blocked = {'executable': False, 'code': compatibility['code'], 'reason': compatibility['reason']}
+            return {'resume': dict(blocked), 'retry': dict(blocked)}
+        status = (run or {}).get('status')
+        observed = (run or {}).get('observed_status')
+        if status in ('running', 'queued') and observed != 'interrupted':
+            active = {'executable': False, 'code': 'run_active', 'reason': 'Job is currently queued or running'}
+            return {'resume': dict(active), 'retry': dict(active)}
+        allowed = {'executable': True, 'code': 'allowed', 'reason': ''}
+        return {'resume': dict(allowed), 'retry': dict(allowed)}
+
+    def assess_run_compatibility(self, run=None, params=None, run_id=None):
+        maintenance = (getattr(self.config, 'web', None) or {}).get('maintenance')
+        if isinstance(maintenance, dict) and maintenance.get('enabled'):
+            return _compat(
+                False,
+                'coordinator',
+                'coordinator_managed',
+                'Maintenance is managed by the coordinator; use the collection panel',
+            )
+        if run is None and params is None and run_id is not None:
+            run = self.store.run(run_id)
+        effective_params = params if params is not None else (run.get('params') if isinstance(run, dict) else {})
+        if effective_params is None:
+            effective_params = {}
+        if not isinstance(effective_params, dict):
+            return _compat(
+                False,
+                'root_engine',
+                'unsupported_params',
+                'Job parameters must be an object supported by the compatibility worker',
+            )
+        stage = effective_params.get('stage', 'all')
+        if stage not in SUPPORTED_STAGES:
+            if stage in RELATION_STAGES:
+                return _compat(
+                    False,
+                    'coordinator',
+                    'unsupported_stage',
+                    'Relationship tasks require the coordinator queue; the compatibility worker cannot run them',
+                )
+            return _compat(
+                False,
+                'coordinator',
+                'unsupported_stage',
+                f"Stage '{stage}' requires the root maintenance engine or coordinator; the compatibility worker cannot run it",
+            )
+        if effective_params.get('mode') or any(effective_params.get(key) for key in REPAIR_PARAMS):
+            return _compat(
+                False,
+                'historical_repair',
+                'historical_repair_job',
+                'Historical repair or mode-scoped jobs belong to their frozen runtime / coordinator; '
+                'the compatibility worker cannot run them',
+            )
+        if 'mode' in effective_params and effective_params['mode'] is not None:
+            return _compat(
+                False,
+                'historical_repair',
+                'historical_repair_job',
+                'Historical repair or mode-scoped jobs belong to their frozen runtime / coordinator; '
+                'the compatibility worker cannot run them',
+            )
+        workers = effective_params.get('workers')
+        if workers is not None and (isinstance(workers, bool) or workers != 1):
+            return _compat(
+                False,
+                'root_engine',
+                'unsupported_workers',
+                'Multi-worker or non-single-worker jobs belong to the root maintenance engine; '
+                'the compatibility worker supports workers=1 only',
+            )
+        root_keys = sorted(
+            key for key in ROOT_ENGINE_PARAMS
+            if key in effective_params and effective_params[key] not in (None, False)
+        )
+        if root_keys:
+            return _compat(
+                False,
+                'root_engine',
+                'root_engine_params',
+                f"Root maintenance engine parameter(s) ({', '.join(root_keys)}) are not supported by the compatibility worker",
+            )
+        unknown_keys = sorted(key for key in effective_params if key not in SUPPORTED_PARAMS)
+        if unknown_keys:
+            return _compat(
+                False,
+                'root_engine',
+                'unsupported_params',
+                f"Unsupported parameter(s) ({', '.join(unknown_keys)}) belong to the root maintenance engine; "
+                'the compatibility worker supports legacy single-worker parameters only',
+            )
+        run_status = run.get('status') if isinstance(run, dict) else None
+        if run_status == 'collecting':
+            return _compat(
+                False,
+                'coordinator',
+                'collecting_run',
+                "Jobs with status 'collecting' belong to the root maintenance engine or coordinator; "
+                'the compatibility worker cannot take them over',
+            )
+        effective_run_id = run_id or (run.get('id') if isinstance(run, dict) else None)
+        if effective_run_id:
+            placeholders = ','.join(['%s'] * len(SUPPORTED_TASK_KINDS))
+            unsupported_rows = self.store.execute(
+                'SELECT DISTINCT kind FROM tasks WHERE run_id=%s AND kind NOT IN (' + placeholders + ') ORDER BY kind',
+                (effective_run_id, *sorted(SUPPORTED_TASK_KINDS)),
+            )
+            if unsupported_rows:
+                kinds = [str(row['kind']) for row in unsupported_rows]
+                return _compat(
+                    False,
+                    'root_engine',
+                    'unsupported_task_kinds',
+                    f"Job contains unsupported task kind(s) ({', '.join(kinds)}) owned by the root maintenance engine; "
+                    'the compatibility worker cannot take it over',
+                )
+            dirty_rows = self.store.execute(
+                "SELECT COUNT(*) AS n FROM exports WHERE run_id=%s AND status='dirty'",
+                (effective_run_id,),
+            )
+            if dirty_rows and dirty_rows[0]['n']:
+                return _compat(
+                    False,
+                    'root_engine',
+                    'dirty_exports',
+                    f"Job has {dirty_rows[0]['n']} dirty export(s) owned by the root maintenance engine; "
+                    'the compatibility worker cannot flush them',
+                )
+        return _compat(True, 'website_compat', 'compatible', '')
+
+    def require_compatible_scope(self, params):
+        assessment = self.assess_run_compatibility(params=params or {})
+        if not assessment['executable']:
+            raise IncompatibleJobError(assessment['code'], assessment['reason'], owner=assessment['owner'])
+        return assessment
+
+    def require_compatible_run(self, run=None, run_id=None):
+        assessment = self.assess_run_compatibility(run=run, run_id=run_id)
+        if not assessment['executable']:
+            raise IncompatibleJobError(assessment['code'], assessment['reason'], owner=assessment['owner'])
+        return assessment
+
+    def require_ordinary_scope(self, params):
+        return self.require_compatible_scope(params)
 
     def start(self, params=None, foreground=False):
-        params = {'stage': 'all', **{k: v for k, v in (params or {}).items() if v is not None and v is not False}}
-        self.require_ordinary_scope(params)
+        raw_params = dict(params or {})
+        self.require_compatible_scope(raw_params)
+        params = {'stage': 'all', **{k: v for k, v in raw_params.items() if v is not None and v is not False}}
         if params.get('max_tasks') is not None and params['max_tasks'] <= 0:
             raise ValueError('Task budget must be positive')
         if params.get('publication') and not str(params['publication']).isdigit():
             raise ValueError('Publication identifier must be numeric')
         with self.store.lock('submit'):
-            active = self.store.execute("SELECT id,pid,status FROM runs WHERE status IN ('queued','running') "
-                                        'ORDER BY created_at DESC LIMIT 1')
-            if active:
-                run = active[0]
-                if run['status'] == 'queued' or self._alive(run['pid']):
-                    if self.store.run(run['id'])['params'] != params:
+            self.require_compatible_scope(params)
+            active = self.store.execute("SELECT id,pid,status FROM runs WHERE status IN ('queued','running','collecting') "
+                                        'ORDER BY created_at DESC')
+            for run in active:
+                if run['status'] in ('queued', 'collecting') or self._alive(run['pid']):
+                    if run['status'] == 'collecting':
                         raise BusyError('A different update scope is active; finish or resume that job first')
+                    candidate = self.store.run(run['id'])
+                    if candidate['params'] != params:
+                        raise BusyError('A different update scope is active; finish or resume that job first')
+                    self.require_compatible_run(run=candidate, run_id=run['id'])
                     return {'run_id': run['id'], 'status': run['status'], 'reused': True}
             run_id = self.store.create_run(params)
             if not foreground:
@@ -130,16 +317,17 @@ class Service:
         self.store.set_run(run_id, pid=process.pid)
 
     def resume(self, run_id, retry=False, foreground=False):
-        self.require_ordinary_scope(self.store.run(run_id)['params'])
+        self.require_compatible_run(run_id=run_id)
         with self.store.lock('submit'):
-            active = self.store.execute("SELECT id,pid,status FROM runs WHERE status IN ('queued','running')")
+            active = self.store.execute("SELECT id,pid,status FROM runs WHERE status IN ('queued','running','collecting')")
             for current in active:
-                if self._alive(current['pid']):
+                if current['status'] == 'collecting' or self._alive(current['pid']):
                     if current['id'] != run_id:
                         raise BusyError('A different update scope is active; finish or resume that job first')
                     return {'run_id': run_id, 'status': current['status'], 'reused': True}
             with self.store.lock('worker'):
                 run = self.store.run(run_id)
+                self.require_compatible_run(run=run, run_id=run_id)
                 self.store.execute("UPDATE tasks SET status='pending' WHERE run_id=%s AND status='running'", (run_id,))
                 if retry:
                     self.store.execute("UPDATE tasks SET status='pending' WHERE run_id=%s "
@@ -372,7 +560,7 @@ class Service:
         stats['source_no_data_fields'] = stats.get('source_no_data_fields', 0) + sum(v == 'no_data' for v in states.values())
 
     def work(self, run_id):
-        self.require_ordinary_scope(self.store.run(run_id)['params'])
+        self.require_compatible_run(run_id=run_id)
         stopping = [False]
         previous = {}
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -380,6 +568,7 @@ class Service:
         try:
             with self.store.lock():
                 run = self.store.run(run_id)
+                self.require_compatible_run(run=run, run_id=run_id)
                 params, stats = run['params'], run['stats']
                 self.store.set_run(run_id, status='running', pid=os.getpid(), error='')
                 self.store.execute("UPDATE tasks SET status='pending' WHERE run_id=%s AND status='running'", (run_id,))
@@ -396,9 +585,15 @@ class Service:
                         self._seed_enrich(run_id, params, stats)
                         task = self.store.next_task(run_id, ['enrich'])
                     if task is None:
+                        self.flush_exports(run_id)
+                        post_check = self.assess_run_compatibility(run=run, run_id=run_id)
+                        if not post_check['executable']:
+                            self.store.set_run(run_id, status='blocked', stats=stats,
+                                               error=post_check['code'] + ': ' + post_check['reason'])
+                            raise IncompatibleJobError(post_check['code'], post_check['reason'], owner=post_check['owner'])
                         counts = self.store.counts(run_id)
-                        status = 'partial' if any(counts.get(s) for s in ('failed', 'blocked', 'deferred')) else 'completed'
-                        self.store.set_run(run_id, status=status, stats=stats)
+                        status, error = _completion_outcome(counts)
+                        self.store.set_run(run_id, status=status, stats=stats, error=error)
                         return
                     self.store.task_state(task['id'], 'running')
                     try:
@@ -408,10 +603,22 @@ class Service:
                             self._catalog(run_id, task['payload'])
                         elif task['kind'] == 'fetch':
                             self._fetch(run_id, task['payload'], stats)
-                        else:
+                        elif task['kind'] == 'enrich':
                             self._enrich(run_id, task['payload'], stats)
+                        else:
+                            raise IncompatibleJobError(
+                                'unsupported_task_kinds',
+                                f"Task kind '{task['kind']}' belongs to the root maintenance engine; "
+                                'the compatibility worker cannot run it',
+                                owner='root_engine',
+                            )
                         self.flush_exports(run_id)
                         self.store.task_state(task['id'], 'done')
+                    except IncompatibleJobError as error:
+                        self.store.db.rollback()
+                        self.store.task_state(task['id'], 'pending')
+                        self.store.set_run(run_id, status='blocked', stats=stats, error=error.code + ': ' + str(error))
+                        raise
                     except FutureYearPending as error:
                         self.store.db.rollback()
                         self.store.task_state(task['id'], 'deferred', json.dumps(error.detail))
@@ -439,6 +646,8 @@ class Service:
                         self.store.set_run(run_id, status='paused', stats=stats)
                         return
                 self.store.set_run(run_id, status='paused', stats=stats)
+        except IncompatibleJobError:
+            raise
         except Exception as error:
             self.store.db.rollback()
             self.store.set_run(run_id, status='blocked', error=type(error).__name__ + ': operation interrupted; inspect local logs')

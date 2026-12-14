@@ -12,6 +12,7 @@ import unicodedata
 from contextlib import closing
 from pathlib import Path
 
+from ..cnki_resources import ResourceError
 from .builder import build_bundle
 from .converter import ConversionError, ConverterConfig, doctor
 from .inspector import ProbeError
@@ -81,10 +82,15 @@ def main(argv=None):
     subs = parser.add_subparsers(dest="command", required=True)
     check = subs.add_parser("doctor", help="Check tool, pinned version, fonts and PDF support")
     ingest = subs.add_parser("ingest-file", help="Build a reading bundle and Stage-4 patch")
-    for sub in (check, ingest):
+    sync_res = subs.add_parser("sync-resources", help="Build or refresh the CNKI resource availability projection")
+    for sub in (check, ingest, sync_res):
         sub.add_argument("--config", default=argparse.SUPPRESS)
+    sync_res.add_argument("--raw-root", type=Path)
+    sync_res.add_argument("--resource-index-path", type=Path)
+    sync_res.add_argument("--force", action="store_true")
     ingest.add_argument("source", type=Path)
     ingest.add_argument("--raw-root", type=Path)
+    ingest.add_argument("--resource-index-path", type=Path)
     catalog = ingest.add_mutually_exclusive_group()
     catalog.add_argument("--catalog", type=Path)
     catalog.add_argument("--index-path", type=Path)
@@ -105,6 +111,15 @@ def main(argv=None):
             result = doctor(converter)
             print(json.dumps(result, ensure_ascii=False))
             return 0 if result["ready"] else 1
+        if args.command == "sync-resources":
+            from ..cnki_resource_index import sync_resource_projection
+            root = args.raw_root or config.get("raw_root")
+            if not root:
+                raise ValueError("raw_root_required")
+            proj_path = args.resource_index_path or config.get("resource_index_path")
+            result = sync_resource_projection(root, projection_path=proj_path, force=args.force)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         root = args.raw_root or config.get("raw_root")
         if not root:
             raise ValueError("raw_root_required")
@@ -127,6 +142,7 @@ def main(argv=None):
             paper = dict(paper, paper_id=args.paper_id)
         result = build_bundle(args.source, root, paper, converter_config=converter,
                               mineru_output=args.mineru_output, fulltext_sqlite_path=config.get("fulltext_sqlite_path"),
+                              resource_index_path=args.resource_index_path or config.get("resource_index_path"),
                               mineru_config=None if args.no_mineru or args.mineru_output else config.get("mineru"))
         print(json.dumps(result, ensure_ascii=False))
         return 0
@@ -135,6 +151,9 @@ def main(argv=None):
         if hasattr(exc, "report"):
             result.update(state=exc.report["state"], source_probe=exc.report)
         print(json.dumps(result), file=sys.stderr)
+        return 1
+    except ResourceError as exc:
+        print(json.dumps({"state": "failed", "error": exc.code}), file=sys.stderr)
         return 1
     except (ValueError, OSError, sqlite3.Error, KeyError) as exc:
         # Filenames, credentials and private endpoints may appear in exception

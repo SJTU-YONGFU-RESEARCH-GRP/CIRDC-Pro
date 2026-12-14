@@ -7,7 +7,7 @@ import re
 import sqlite3
 import time
 import unicodedata
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -339,7 +339,10 @@ class Catalog:
         self.local_preview = self.config.get("mode") == "local_preview" or not self.config.get("mysql")
         if self.config.get("resource_backend", "local") not in {"local", "external"}:
             raise ValueError("invalid_cnki_resource_backend")
-        self.resources = resources or LocalBundleProvider(self.config.get("raw_root"))
+        self.resources = resources or LocalBundleProvider(
+            self.config.get("raw_root"),
+            projection_path=self.config.get("resource_index_path"),
+        )
         if not self.local_preview and self.config["mysql"].get("database") in ("cirdc", "cirdc_arxiv"):
             raise ValueError("cnki_database_required")
 
@@ -418,7 +421,80 @@ class Catalog:
                 tracks[row["paper_id"]].append(row)
         return tracks
 
-    def _format_detail(self, row_id, doc, tracks=None):
+    def _projection_context(self):
+        from .cnki_resources import LocalBundleProvider
+        if not isinstance(self.resources, LocalBundleProvider):
+            return "external", {
+                "state": "external",
+                "ready_bundles": None,
+                "total_bundles": None,
+                "corrupt_bundles": 0,
+                "synced_at": None,
+                "updated_at": None,
+            }
+        status = self.resources.projection_status()
+        public = {
+            key: status[key]
+            for key in ("state", "ready_bundles", "total_bundles", "corrupt_bundles", "synced_at", "updated_at")
+        }
+        state = status["state"]
+        if state == "not_configured":
+            return "not_configured", public
+        if state == "missing" and status.get("empty_library"):
+            return "empty", public
+        return state, public
+
+    def _search_projection(self, has_fulltext):
+        from .cnki_resources import ResourceError
+        mode, public = self._projection_context()
+        if has_fulltext and mode in ("missing", "unavailable"):
+            raise ResourceError("resource_projection_" + mode, 503)
+        # Both the ready set and its complement depend on projection coverage.
+        partial = bool(has_fulltext) and mode == "stale"
+        return mode, {"resource_projection": public, "partial": partial, "total_exact": not partial}
+
+    @contextmanager
+    def _search_index(self, mode, *, required):
+        from .cnki_resources import ResourceError
+        attach = mode in ("ready", "stale")
+        res_ctx = self.resources.projection_uri() if attach else nullcontext(None)
+        with res_ctx as uri, closing(self.index_connection()) as db:
+            if attach:
+                if uri is None:
+                    mode = "unavailable"
+                else:
+                    try:
+                        db.execute("ATTACH DATABASE ? AS res", (uri,))
+                    except sqlite3.Error as exc:
+                        if required:
+                            raise ResourceError("resource_projection_unavailable", 503) from exc
+                        mode = "unavailable"
+                if required and mode == "unavailable":
+                    raise ResourceError("resource_projection_unavailable", 503)
+            yield db, mode
+
+    def _safe_resource_summary(self, item):
+        from .cnki_resources import ResourceError
+        try:
+            return self.resources.summary(item)
+        except ResourceError as exc:
+            code = exc.code
+        except (OSError, ValueError):
+            code = "cnki_resource_unavailable"
+        return {
+            "state": "unavailable",
+            "reading_ready": False,
+            "source_format": None,
+            "toc_count": 0,
+            "error": code,
+            "resources": {
+                "caj": {"state": "unavailable"},
+                "pdf": {"state": "unavailable"},
+                "document": {"state": "unavailable", "version": None},
+            },
+        }
+
+    def _format_detail(self, row_id, doc, tracks=None, *, resource_summary=None):
         item = {k: doc.get(k) for k in (
             "cnki_id", "title_en", "degree_year", "abstract_en", "doi", "cnki_url", "fund", "pages",
             "metadata_source", "unit_code", "issue_code", "kns_filename",
@@ -447,10 +523,11 @@ class Catalog:
         classification = classify_institution(doc.get("institution"), doc.get("unit_code"))
         item.update(institution_key=classification["inst_key"], institution_tiers=classification["tiers"],
                     ic_tracks=_track_badges(classify_ic_tracks(doc) if tracks is None else tracks))
-        resource = self.resources.summary(item)
+        resource = resource_summary if resource_summary is not None else self._safe_resource_summary(item)
         fulltext_ready = resource["state"] == "ready"
-        item.update(has_document=resource["reading_ready"], has_fulltext=fulltext_ready, fulltext_ready=fulltext_ready,
-                    resources=resource, pdf_stage=resource["resources"]["pdf"]["state"])
+        item.update(has_document=bool(resource.get("reading_ready")), has_fulltext=fulltext_ready,
+                    fulltext_ready=fulltext_ready, resources=resource,
+                    pdf_stage=resource.get("resources", {}).get("pdf", {}).get("state", "unavailable"))
         return item
 
     def _lookup(self, query, *, paper_id=None, cnki_id=None, filename=None):
@@ -482,8 +559,28 @@ class Catalog:
         return {"paper_id": str(row["id"]), "cnki_id": _data(row["document"])["cnki_id"]}
 
     def overview(self):
-        ready = self.resources.ready_ids()
-        with self.index_reader() as query:
+        proj_mode, proj_public = self._projection_context()
+        ready = None
+        if proj_mode == "external":
+            ready = self.resources.ready_ids()
+            proj_public["ready_bundles"] = len(ready)
+            proj_public["total_bundles"] = len(ready)
+        res_ctx = self.resources.projection_uri() if proj_mode in ("ready", "stale") else nullcontext(None)
+        with res_ctx as res_uri, closing(self.index_connection()) as db:
+            if proj_mode in ("ready", "stale"):
+                if res_uri is None:
+                    proj_mode = "unavailable"
+                    proj_public["state"] = "unavailable"
+                else:
+                    try:
+                        db.execute("ATTACH DATABASE ? AS res", (res_uri,))
+                    except sqlite3.Error:
+                        proj_mode = "unavailable"
+                        proj_public["state"] = "unavailable"
+
+            def query(sql, args=()):
+                return [dict(r) for r in db.execute(sql, args).fetchall()]
+
             columns = _index_columns(query)
             unit = _native_column(columns, "unit_code")
             db_code = _native_column(columns, "db_code")
@@ -509,8 +606,23 @@ class Catalog:
             topics = query(f"SELECT {topic} AS name,COUNT(*) AS count FROM documents d "
                            f"WHERE deleted=0 AND trim(COALESCE({topic},''))<>'' "
                            f"GROUP BY {topic} ORDER BY count DESC,name LIMIT 30")
-            fulltext = query("SELECT COUNT(*) AS n FROM documents WHERE deleted=0 AND cnki_id IN (" +
-                             ",".join("?" for _ in ready) + ")", ready)[0]["n"] if ready else 0
+            if proj_mode in ("ready", "stale"):
+                try:
+                    fulltext = query(
+                        "SELECT COUNT(*) AS n FROM main.documents d "
+                        "JOIN res.resource_availability r ON r.cnki_id=d.cnki_id "
+                        "WHERE d.deleted=0 AND r.state='ready'"
+                    )[0]["n"]
+                except sqlite3.Error:
+                    proj_public["state"] = "unavailable"
+                    fulltext = None
+            elif proj_mode in ("not_configured", "empty"):
+                fulltext = 0
+            elif proj_mode == "external":
+                fulltext = query("SELECT COUNT(*) AS n FROM documents WHERE deleted=0 AND cnki_id IN (" +
+                                 ",".join("?" for _ in ready) + ")", ready)[0]["n"] if ready else 0
+            else:
+                fulltext = None
             tier_counts = dict.fromkeys(VALID_INST_TIERS, 0)
             track_counts = dict.fromkeys(VALID_IC_TRACKS, 0)
             if _taxonomy_indexed(query):
@@ -537,10 +649,11 @@ class Catalog:
             for tier in institution["tiers"]:
                 tier_institutions[tier].append(institution)
         total_papers = int(counts["total"] or 0)
-        fulltext_count = int(fulltext or 0)
+        fulltext_count = int(fulltext) if fulltext is not None else None
         return {"scope": "metadata", "indexed": total_papers, "papers_total": total_papers,
                 "doctoral": int(counts["doctoral"] or 0), "master": int(counts["master"] or 0),
                 "fulltext_ready": fulltext_count, "fulltext_ready_total": fulltext_count,
+                "resource_projection": proj_public,
                 "year_range": {"min": counts["min_year"] or 1999,
                                "max": counts["max_year"] or datetime.now(timezone.utc).year},
                 "institutions": institutions, "majors": majors,
@@ -656,7 +769,8 @@ class Catalog:
                 "cnki_citing": list(citing.values()), "ieee_citing": ieee}
 
     def _search_filters(self, columns, *, degree, institution, major, clc, advisor, low, high, has_fulltext,
-                        cnki_flag, fund_filter, special_topic, inst_tiers="", inst_any="", ic_tracks="", indexed=True):
+                        cnki_flag, fund_filter, special_topic, inst_tiers="", inst_any="", ic_tracks="",
+                        indexed=True, resource_projection_state):
         where, values = ["d.deleted=0"], []
         if degree:
             where.append("d.degree=?")
@@ -675,10 +789,18 @@ class Catalog:
             where.append("d.degree_year<=?")
             values.append(high)
         if has_fulltext:
-            ready = self.resources.ready_ids()
-            expr = "d.cnki_id IN (" + ",".join("?" for _ in ready) + ")" if ready else "1=0"
-            where.append("NOT (" + expr + ")" if has_fulltext == "0" else expr)
-            values.extend(ready)
+            if resource_projection_state in ("ready", "stale"):
+                expr = "EXISTS (SELECT 1 FROM res.resource_availability r WHERE r.cnki_id=d.cnki_id AND r.state='ready')"
+                where.append("NOT " + expr if has_fulltext == "0" else expr)
+            elif resource_projection_state in ("not_configured", "empty"):
+                where.append("1=1" if has_fulltext == "0" else "1=0")
+            elif resource_projection_state == "external":
+                ready = self.resources.ready_ids()
+                expr = "d.cnki_id IN (" + ",".join("?" for _ in ready) + ")" if ready else "1=0"
+                where.append("NOT (" + expr + ")" if has_fulltext == "0" else expr)
+                values.extend(ready)
+            else:
+                raise ValueError("invalid_resource_projection_state")
         if cnki_flag:
             where.append("(" + " OR ".join(_flag_expression(columns, key) for key in cnki_flag) + ")")
         if fund_filter:
@@ -730,11 +852,13 @@ class Catalog:
     def passages(self, paper_id, *, q="", terms="expand", offset=0, limit=50):
         from .cnki_fulltext import paper_passages
         with self.reader() as read:
-            if not self._lookup(read, paper_id=paper_id):
-                raise CatalogNotFound("not_found")
+            rows = read(f"SELECT cnki_id FROM {self.table} WHERE id=? AND deleted=0", (paper_id,))
+        if not rows or not rows[0]["cnki_id"]:
+            raise CatalogNotFound("not_found")
         if terms not in ("", "expand", "exact") or not 0 <= offset <= 10000000 or not 1 <= limit <= 200 or len(q) > 600:
             raise ValueError("invalid_cnki_query")
-        return paper_passages(self.config, int(paper_id), q=q, terms=terms or "expand", offset=offset, limit=limit)
+        return paper_passages(self.config, int(paper_id), cnki_id=rows[0]["cnki_id"],
+                              q=q, terms=terms or "expand", offset=offset, limit=limit)
 
     def search(self, query, limit=20, cursor=None, *, field="all", sort="relevance", view="", k="20", terms="expand",
                degree="", institution="", major="", clc="", year_from="", year_to="", totals="", advisor="", has_fulltext="",
@@ -804,14 +928,20 @@ class Catalog:
         explanation = {"terms": term_mode, "groups": _describe(groups)}
         if exact_id or exact_filename:
             explanation["number"] = exact_id or exact_filename
-        with closing(self.index_connection()) as db:
+        from .cnki_resource_index import summary_from_projection_row
+        proj_mode, coverage = self._search_projection(has_fulltext)
+        res_by_cnki_id = {}
+        with self._search_index(proj_mode, required=bool(has_fulltext)) as (db, proj_mode):
+            if proj_mode == "unavailable":
+                coverage["resource_projection"]["state"] = proj_mode
             indexed = self._taxonomy_filter_state(db, filters)
 
             def read(sql, args=()):
                 return db.execute(sql, args).fetchall()
 
             columns = _index_columns(read)
-            where, values = self._search_filters(columns, **filters, indexed=indexed)
+            where, values = self._search_filters(columns, **filters, indexed=indexed,
+                                                 resource_projection_state=proj_mode)
             if match_expr:
                 from_sql = "metadata_fts f JOIN documents d ON d.id=f.rowid"
                 where.append("metadata_fts MATCH ?")
@@ -832,16 +962,36 @@ class Catalog:
                     ordering = "bm25(metadata_fts) ASC," + ordering
                 rows = read("SELECT d.id,d.document FROM " + from_sql + clause + " ORDER BY " + ordering + " LIMIT ? OFFSET ?",
                             (*values, limit + 1, offset))
-            tracks = self._indexed_tracks(read, [row["id"] for row in rows[:limit]]) if indexed else {}
+            page_rows = [(row["id"], _data(row["document"])) for row in rows[:limit]]
+            tracks = self._indexed_tracks(read, [row_id for row_id, _ in page_rows]) if indexed else {}
+            if proj_mode in ("ready", "stale") and page_rows:
+                cnki_ids = list(dict.fromkeys(doc["cnki_id"] for _, doc in page_rows if doc.get("cnki_id")))
+                if cnki_ids:
+                    for res_row in read(
+                        "SELECT cnki_id, paper_id, db_code, item_key, state, reading_ready, pdf_state, "
+                        "caj_state, document_state, document_version, source_format, toc_count, error_code "
+                        f"FROM res.resource_availability WHERE cnki_id IN ({_csv_placeholders(cnki_ids)})",
+                        cnki_ids,
+                    ):
+                        res_by_cnki_id[res_row["cnki_id"]] = dict(res_row)
         items = []
-        for position, row in enumerate(rows[:limit], offset + 1):
-            item = self._format_detail(row["id"], _data(row["document"]), tracks.get(row["id"]))
+        for position, (row_id, doc) in enumerate(page_rows, offset + 1):
+            if proj_mode in ("ready", "stale"):
+                resource_summary = summary_from_projection_row(str(row_id), res_by_cnki_id.get(doc.get("cnki_id")),
+                                                               absent="missing")
+            elif proj_mode == "not_configured":
+                resource_summary = summary_from_projection_row(str(row_id), None, absent="not_configured")
+            elif proj_mode == "empty":
+                resource_summary = summary_from_projection_row(str(row_id), None, absent="missing")
+            else:
+                resource_summary = None
+            item = self._format_detail(row_id, doc, tracks.get(row_id), resource_summary=resource_summary)
             item["year"] = item["degree_year"]
             if view == "top":
                 item["position"] = position
             items.append(item)
-        return {"scope": "metadata", "items": items, "query": explanation, "total": total, "total_exact": True,
-                "partial": False, "next_cursor": base64.urlsafe_b64encode(json.dumps({"q": signature, "offset": offset + limit}).encode()).decode()
+        return {"scope": "metadata", "items": items, "query": explanation, "total": total, **coverage,
+                "next_cursor": base64.urlsafe_b64encode(json.dumps({"q": signature, "offset": offset + limit}).encode()).decode()
                 if len(rows) > limit and view != "top" else None}
 
 
@@ -944,8 +1094,9 @@ def _reference_item(item):
     raise RuntimeError("invalid_cnki_reference_target")
 
 
-def routes(catalog=None, *, resource_provider=None):
-    from .cnki_acquisition import acquisition_status
+def routes(catalog=None, *, resource_provider=None, prefix="/api/cnki"):
+    from .cnki_acquisition import AGENT_REQUESTS, READER_REQUESTS, acquisition_status
+    from .cnki_agent import agent_resource_summary
     from .cnki_resources import ResourceError, resource_routes
     profile = os.environ.get("CIRDC_CNKI_READER_CONFIG")
     if catalog is None and not profile:
@@ -953,6 +1104,7 @@ def routes(catalog=None, *, resource_provider=None):
     catalog = catalog or Catalog(profile, resources=resource_provider)
     if resource_provider is not None:
         catalog.resources = resource_provider
+    is_agent = prefix.startswith("/api/agent/v1/")
 
     async def endpoint(request):
         try:
@@ -968,6 +1120,8 @@ def routes(catalog=None, *, resource_provider=None):
                 paper = await run_in_threadpool(catalog.paper, cnki_id=cnki_id, filename=filename)
                 if not paper:
                     raise CatalogNotFound("not_found")
+                if is_agent:
+                    paper = {**paper, "resources": agent_resource_summary(paper["resources"], paper["paper_id"])}
                 value = {"paper": paper}
             elif path.endswith("/passages"):
                 value = await run_in_threadpool(catalog.passages, paper_id, q=params.get("q", ""),
@@ -983,13 +1137,24 @@ def routes(catalog=None, *, resource_provider=None):
                 paper = await run_in_threadpool(catalog.paper, paper_id=paper_id)
                 if not paper:
                     raise CatalogNotFound("not_found")
-                acquisition = await run_in_threadpool(acquisition_status, catalog.config, paper_id, paper["resources"])
+                acquisition = await run_in_threadpool(
+                    acquisition_status, catalog.config, paper_id, paper["resources"],
+                    status_prefix=AGENT_REQUESTS if is_agent else READER_REQUESTS,
+                )
+                if is_agent:
+                    paper = {**paper, "resources": agent_resource_summary(paper["resources"], paper["paper_id"])}
                 value = {"paper": {**paper, "acquisition": acquisition}}
             else:
                 options = {key: params[key] for key in ("field", "sort", "view", "k", "terms", "degree", "institution", "major",
                                                         "clc", "year_from", "year_to", "totals", "advisor", "has_fulltext",
                                                         "cnki_flag", "fund_filter", "special_topic", "inst_tiers", "inst_any", "ic_tracks") if key in params}
                 value = await run_in_threadpool(catalog.search, params.get("q", ""), int(params.get("limit", 20)), params.get("cursor"), **options)
+                if is_agent:
+                    value = {**value, "items": [
+                        {**item, "resources": agent_resource_summary(item["resources"], item["paper_id"])}
+                        if isinstance(item, dict) and "resources" in item else item
+                        for item in value.get("items", [])
+                    ]}
             return JSONResponse(value, headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
         except CatalogNotFound as exc:
             return JSONResponse({"error": str(exc)}, status_code=404)
@@ -1000,7 +1165,12 @@ def routes(catalog=None, *, resource_provider=None):
         except (OSError, RuntimeError, sqlite3.Error, pymysql.MySQLError):
             return JSONResponse({"error": "cnki_catalog_unavailable"}, status_code=503)
 
-    return [Route(path, endpoint) for path in ("/api/cnki/papers", "/api/cnki/overview", "/api/cnki/advisors", "/api/cnki/resolve",
-            "/api/cnki/papers/{paper_id:int}/passages", "/api/cnki/papers/{paper_id:int}/cited-by",
-            "/api/cnki/papers/{paper_id:int}", "/api/cnki/papers/{paper_id:int}/references", "/api/cnki/papers/{paper_id:int}/references/{order:int}")
-            ] + ([] if catalog.config.get("resource_backend", "local") == "external" else resource_routes(catalog, catalog.resources))
+    base = prefix.rstrip("/")
+    catalog_routes = [Route(base + suffix, endpoint) for suffix in (
+        "/papers", "/overview", "/advisors", "/resolve",
+        "/papers/{paper_id:int}/passages", "/papers/{paper_id:int}/cited-by",
+        "/papers/{paper_id:int}", "/papers/{paper_id:int}/references", "/papers/{paper_id:int}/references/{order:int}",
+    )]
+    if is_agent or catalog.config.get("resource_backend", "local") == "external":
+        return catalog_routes
+    return catalog_routes + resource_routes(catalog, catalog.resources)

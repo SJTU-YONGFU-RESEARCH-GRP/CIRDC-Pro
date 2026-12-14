@@ -426,6 +426,40 @@ def test_redirected_fallback_replays_in_canonical_shard(config, tmp_path):
     assert len(local_rows(config, 'paper_files')) == 1
 
 
+def test_rebuild_lock_covers_dirty_job_and_build(config, monkeypatch):
+    from unittest.mock import MagicMock, call
+    from cirdc.cnki import __main__ as cli
+
+    steps = MagicMock(**{'job.return_value': 7, 'build.return_value': {'status': 'complete'}})
+    store = MagicMock(config=config, query=steps.query, create_job=steps.job)
+    monkeypatch.setattr(cli, 'load', lambda *_args, **_kwargs: config)
+    monkeypatch.setattr(cli, 'Store', lambda config: store)
+    monkeypatch.setattr(shards, 'writer_lock', steps.lock)
+    monkeypatch.setattr(index, 'build', steps.build)
+    assert cli.main(['--config', 'private.json', 'rebuild-index']) == 0
+    assert steps.mock_calls == [
+        call.lock(config), call.lock().__enter__(), call.query('UPDATE papers SET index_dirty=1'),
+        call.job('index', {'rebuild': True}), call.build(store, 7), call.lock().__exit__(None, None, None)]
+
+
+@pytest.mark.parametrize('fields', [{'doi': '10.1234/unused'}, {'kns_filename': 'unused.nh'}])
+def test_enrich_identity_rejects_unclaimed_replacement(config, tmp_path, fields):
+    pipeline.import_local(config, export_file(tmp_path, [record(), record(2, doi=DOI, kns_filename='old.nh')]))
+    first, target = local_rows(config)
+    patch = tmp_path / 'patch.json'
+    batch = [dict(paper_id=first['id'], doi='10.1234/fill'), dict(paper_id=target['id'], fields=fields)]
+    patch.write_text(json.dumps(batch))
+    with pytest.raises(model.PaperIdentityError, match='enrich_identity_conflict') as conflict:
+        pipeline.enrich_local(config, patch)
+    assert conflict.value.paper_ids == (target['id'],)
+    assert local_rows(config) == [first, target]
+    assert not (Path(config['raw_root']) / 'metadata/.evidence/enrich').exists()
+    batch[1]['fields'] = dict(doi='https://doi.org/' + DOI.upper(), kns_filename='OLD.NH')
+    patch.write_text(json.dumps(batch))
+    assert pipeline.enrich_local(config, patch)['enriched'] == 2
+    assert [row['doi'] for row in local_rows(config)] == ['10.1234/fill', DOI]
+
+
 def test_enrich_exposes_doi_alias_conflict_before_writing(config, tmp_path, monkeypatch, capsys):
     from cirdc.cnki import __main__ as cli
 

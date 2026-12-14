@@ -87,6 +87,10 @@ const messages:Record<string,string>={
  '全文已接收，等待转换':'Full text received and awaiting conversion',
  '正在转换全文':'Converting full text',
  '全文已就绪':'Full text ready',
+ '获取任务已完成，正在核验本地 PDF。':'Acquisition complete. Checking the local PDF.',
+ '本地 PDF 仍不可读，已停止自动核验。':'The local PDF is still unreadable. Automatic checks have stopped.',
+ '本地 PDF 核验失败，请稍后重新核验。':'Could not check the local PDF. Try again later.',
+ '重新核验 PDF':'Recheck PDF',
  '知网验证挂起，请联系管理员':'CNKI verification paused the request. Contact an administrator.',
  '文件受 DRM 保护，无法转换':'DRM protection prevents file conversion',
  '全文暂不可获取':'Full text temporarily unavailable',
@@ -1233,4 +1237,24 @@ Object.assign(messages,{
  "复制图片失败，浏览器可能拒绝了剪贴板访问，请改用下载。":"The image could not be copied; the browser may have blocked clipboard access. Use Download instead.",
  "复制图注失败，请手动选择文字复制。":"The caption could not be copied. Select the text to copy it manually.",
  "快捷键：←/→ 切换，+/- 缩放，0 适应屏幕，1 原始尺寸，R 旋转，Esc 关闭":"Shortcuts: ←/→ switch figures, +/- zoom, 0 fit to screen, 1 actual size, R rotate, Esc close"
+});
+
+// Dual maintenance engine ownership notices.
+Object.assign(messages,{
+ "当前由协调器统一托管维护任务，网页兼容引擎不可执行启动、恢复或重试；请改用采集与补全面板或根维护引擎。":"Maintenance is managed by the coordinator. The website compatibility engine cannot start, resume, or retry jobs; use the collection panel or the root maintenance engine instead.",
+ "该作业属于历史修复或受控模式任务，归属冻结运行环境 / 协调器，网页兼容引擎禁止接管。":"This is a historical repair or mode-scoped job owned by its frozen runtime / coordinator. The website compatibility engine cannot take it over.",
+ "该作业当前处于分布式采集状态，归属根维护引擎 / 协调器，网页兼容引擎不可接管。":"This job is in distributed collecting status and is owned by the root maintenance engine / coordinator. The website compatibility engine cannot take it over.",
+ "该作业阶段超出网页兼容引擎支持范围，归属根维护引擎 / 协调器，网页管理端仅支持只读查看。":"This job's stage is outside the website compatibility engine's supported scope and belongs to the root maintenance engine / coordinator. Read-only viewing remains available here.",
+ "该作业包含网页兼容引擎不支持的任务类型，归属根维护引擎，请在根维护引擎中恢复或重试。":"This job contains task kinds unsupported by the website compatibility engine (owned by the root maintenance engine). Resume or retry it from the root maintenance engine.",
+ "该作业存在根维护引擎延迟导出记录，归属根维护引擎，网页兼容引擎不可接管或标记完成。":"This job has deferred dirty exports owned by the root maintenance engine. The website compatibility engine cannot flush them or mark the job completed.",
+ "该作业使用根维护引擎专有参数或多并发配置，归属根维护引擎，请在根维护引擎中恢复或重试。":"This job uses root maintenance engine parameters or multi-worker settings. Resume or retry it from the root maintenance engine.",
+ "该作业超出网页兼容引擎可执行范围，网页管理端仅保留只读查询，请在对应维护引擎中操作。":"This job is outside the website compatibility engine's executable scope. Read-only inspection remains available here; manage it in its owning maintenance engine."
+});
+
+// Unified search source lifecycle, mid-pagination recovery, and partial coverage notices.
+Object.assign(messages,{
+ "重新检索":"Search again",
+ "{source} 在翻页过程中已恢复，已从后续页补入；如需完整跨页排序请从头刷新。":"{source} recovered during pagination and was added from later pages. Refresh from the start for complete cross-page ordering.",
+ "从头刷新以完整排序":"Refresh from start for full order",
+ "{source} 索引尚未完全就绪，当前结果为部分覆盖，总数仅供参考。":"{source} index is not fully ready yet; current results provide partial coverage and totals are approximate."
 });

@@ -330,3 +330,15 @@ def test_all_selected_identifiers_cross_the_seed_batch_boundary_without_duplicat
     ctx['service']._seed_early_access(job, selected, stats)
     tasks = ctx['store'].execute('SELECT task_key FROM tasks WHERE run_id=%s AND kind=%s', (job, 'early_access'))
     assert len(tasks) == 501 and {r['task_key'] for r in tasks} == set(numbers)
+
+
+def test_root_engine_completion_outcome_blocks_pending_tasks_and_exports():
+    from cirdc.engine import _completion_outcome
+    assert _completion_outcome({'done': 3, 'total': 3, 'exports_pending': 0}) == ('completed', '')
+    assert _completion_outcome({'done': 2, 'deferred': 1, 'total': 3, 'exports_pending': 0}) == ('partial', '')
+    status, error = _completion_outcome({'done': 2, 'pending': 1, 'total': 3, 'exports_pending': 0})
+    assert status == 'blocked' and '1 pending task(s)' in error
+    status, error = _completion_outcome({'done': 2, 'running': 1, 'total': 3, 'exports_pending': 0})
+    assert status == 'blocked' and '1 running task(s)' in error
+    status, error = _completion_outcome({'done': 2, 'total': 2, 'exports_pending': 2})
+    assert status == 'blocked' and '2 pending export(s)' in error

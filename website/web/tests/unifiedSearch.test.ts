@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {blankFilters,clearIdentifierFallbackFilters,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,identifierFallbackMessages,paperKey,parseIdentifierFallback,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type IdentifierFallback} from '../src/unifiedSearch.ts';
+import {blankFilters,clearIdentifierFallbackFilters,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,identifierFallbackMessages,mergeSourceState,paperKey,parseIdentifierFallback,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type IdentifierFallback} from '../src/unifiedSearch.ts';
 
 const exactDoi={
  kind:'doi',
@@ -146,4 +146,128 @@ test('CNKI taxonomy survives link restoration and stays scoped to checked CNKI',
  assert.deepEqual(filtersFromSearch(searchHref(filters).slice(1),'25',[...available]),filters);
  const hidden=requestParams({...filters,sources:'ieee,arxiv'},()=>[]);
  for(const key of ['inst_tiers','inst_any','ic_tracks'])assert.equal(hidden.has(key),false);
+});
+
+test('unavailableSources detects both legacy error status and temporary_error lifecycle state',()=>{
+ assert.deepEqual(
+  unavailableSources({
+   ieee:{status:'ok',state:'ok',total:3},
+   arxiv:{status:'ok',state:'temporary_error',total:null,retryable:true},
+   cnki:{status:'error',state:'temporary_error',total:null,retryable:true},
+  }),
+  ['arxiv','cnki'],
+ );
+ assert.deepEqual(
+  unavailableSources({
+   ieee:{status:'ok',state:'exhausted',total:3,exhausted:true},
+   arxiv:{status:'unconfigured',state:'unconfigured',total:null},
+   cnki:{status:'skipped_field',state:'skipped_field',total:null},
+  }),
+  [],
+ );
+});
+
+test('mergeSourceState preserves failures, mid-pagination recovery, and downstream partial across pages',()=>{
+ // Page 1: CNKI temporarily fails while IEEE succeeds.
+ const page1=mergeSourceState(undefined,{
+  sources:{
+   ieee:{status:'ok',state:'ok',total:null,total_exact:false,exhausted:false,partial:false,retryable:false},
+   cnki:{status:'error',state:'temporary_error',total:null,total_exact:false,exhausted:false,partial:false,retryable:true,error:'search_busy'},
+  },
+  notes:[],
+  partial:true,
+ },false);
+ assert.deepEqual(page1.unavailable,['cnki']);
+ assert.deepEqual(page1.recovered,[]);
+ assert.deepEqual(page1.partialSources,[]);
+ assert.equal(page1.partial,true);
+
+ // Page 2 (still failing): keeps CNKI unavailable without losing warning.
+ const page2StillFailed=mergeSourceState(page1,{
+  sources:{
+   ieee:{status:'ok',state:'exhausted',total:null,total_exact:false,exhausted:true,partial:false,retryable:false},
+   cnki:{status:'error',state:'temporary_error',total:null,total_exact:false,exhausted:false,partial:false,retryable:true,error:'search_busy'},
+  },
+  notes:[],
+  partial:true,
+ },true);
+ assert.deepEqual(page2StillFailed.unavailable,['cnki']);
+ assert.deepEqual(page2StillFailed.recovered,[]);
+ assert.equal(page2StillFailed.partial,true);
+
+ // Page 2 (missing CNKI entry in payload): never silently drops prior failure.
+ const page2Omitted=mergeSourceState(page1,{
+  sources:{ieee:{status:'ok',state:'exhausted',total:null}},
+  notes:[],
+  partial:false,
+ },true);
+ assert.deepEqual(page2Omitted.unavailable,['cnki']);
+ assert.equal(page2Omitted.partial,true);
+
+ // Page 2 (CNKI recovers mid-pagination): clears unavailable and surfaces recovery notice.
+ const page2Recovered=mergeSourceState(page1,{
+  sources:{
+   ieee:{status:'ok',state:'exhausted',total:null,exhausted:true,partial:false},
+   cnki:{status:'ok',state:'ok',total:null,exhausted:false,partial:false,recovered:true},
+  },
+  notes:[{source:'cnki',code:'source_recovered_mid_pagination'}],
+  partial:false,
+ },true);
+ assert.deepEqual(page2Recovered.unavailable,[]);
+ assert.deepEqual(page2Recovered.recovered,['cnki']);
+ assert.equal(page2Recovered.partial,false);
+ assert.equal(page2Recovered.notes.some(n=>n.source==='cnki'&&n.code==='source_recovered_mid_pagination'),true);
+
+ // Page 3 (normal continuation after recovery): retains mid-pagination recovery banner.
+ const page3AfterRecovery=mergeSourceState(page2Recovered,{
+  sources:{
+   ieee:{status:'ok',state:'exhausted',total:null,exhausted:true,partial:false},
+   cnki:{status:'ok',state:'exhausted',total:null,exhausted:true,partial:false},
+  },
+  notes:[],
+  partial:false,
+ },true);
+ assert.deepEqual(page3AfterRecovery.unavailable,[]);
+ assert.deepEqual(page3AfterRecovery.recovered,['cnki']);
+ assert.equal(page3AfterRecovery.sources.cnki?.recovered,true);
+ assert.equal(page3AfterRecovery.notes.some(n=>n.source==='cnki'&&n.code==='source_recovered_mid_pagination'),true);
+
+ // Downstream partial coverage propagates and persists across pages.
+ const partialPage1=mergeSourceState(undefined,{
+  sources:{
+   ieee:{status:'ok',state:'ok',total:10,total_exact:true,partial:true},
+   arxiv:{status:'ok',state:'ok',total:4,total_exact:true,partial:false},
+  },
+  notes:[{source:'ieee',code:'source_partial'}],
+  partial:true,
+ },false);
+ assert.deepEqual(partialPage1.unavailable,[]);
+ assert.deepEqual(partialPage1.partialSources,['ieee']);
+ assert.equal(partialPage1.partial,true);
+
+ const partialPage2=mergeSourceState(partialPage1,{
+  sources:{
+   ieee:{status:'ok',state:'exhausted',total:null,partial:false},
+   arxiv:{status:'ok',state:'exhausted',total:null,partial:false},
+  },
+  notes:[],
+  partial:false,
+ },true);
+ assert.deepEqual(partialPage2.partialSources,['ieee']);
+ assert.equal(partialPage2.partial,true);
+ assert.equal(partialPage2.notes.some(n=>n.source==='ieee'&&n.code==='source_partial'),true);
+
+ // Fresh search (append=false) resets prior failure, recovery, and partial state.
+ const fresh=mergeSourceState(page3AfterRecovery,{
+  sources:{
+   ieee:{status:'ok',state:'ok',total:3,total_exact:true,partial:false},
+   cnki:{status:'ok',state:'ok',total:2,total_exact:true,partial:false},
+  },
+  notes:[],
+  partial:false,
+ },false);
+ assert.deepEqual(fresh.unavailable,[]);
+ assert.deepEqual(fresh.recovered,[]);
+ assert.deepEqual(fresh.partialSources,[]);
+ assert.equal(fresh.partial,false);
 });

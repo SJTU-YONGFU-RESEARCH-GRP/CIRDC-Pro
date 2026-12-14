@@ -86,6 +86,38 @@ def test_csrf_and_admin_sessions_are_separate(website):
         assert local.get('/api/admin/users', headers={'Host':'example.com'}).status_code == 400
 
 
+@pytest.mark.parametrize('operation,hook', [('login', 'verify'), ('change', 'hash')])
+def test_password_race_admin_reset_wins(website, monkeypatch, operation, hook):
+    accounts, admin = Accounts(), Accounts()
+    accounts.create('alice', 'fixture-old-password')
+    accounts.login('alice', 'fixture-old-password', 'reader', 'fixture-ip')
+    hasher_type = type(accounts.hasher)
+    original = getattr(hasher_type, hook)
+
+    def reset_after_argon2(hasher, *args):
+        result = original(hasher, *args)
+        if hasher is accounts.hasher:
+            admin.reset('alice', 'fixture-reset-password', actor='admin')
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hasher_type, hook, reset_after_argon2)
+        if operation == 'login':
+            with pytest.raises(ValueError, match='Username or password is incorrect'):
+                accounts.login('alice', 'fixture-old-password', 'reader', 'fixture-ip')
+        else:
+            with pytest.raises(ValueError, match='Current password is incorrect'):
+                accounts.change('alice', 'fixture-old-password', 'fixture-new-password')
+
+    with accounts.db() as db:
+        assert db.execute('SELECT COUNT(*) FROM sessions').fetchone()[0] == 0
+        assert db.execute('SELECT COUNT(*) FROM attempts').fetchone()[0] == int(operation == 'login')
+    actions = [event['action'] for event in accounts.events()]
+    assert actions == (['login_failed'] if operation == 'login' else []) + ['password_reset', 'login', 'account_create']
+    _, user = accounts.login('alice', 'fixture-reset-password', 'reader', 'fixture-ip')
+    assert user['must_change'] is True
+
+
 def test_passwords_are_hashed_and_login_throttled(website):
     accounts = Accounts()
     accounts.create('alice','fixture-secret-password')

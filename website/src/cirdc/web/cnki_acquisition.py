@@ -226,10 +226,10 @@ def _pdf_ready(resources):
     return resources.get("resources", {}).get("pdf", {}).get("state") == "ready"
 
 
-def acquisition_status(config, paper_id, resources):
+def acquisition_status(config, paper_id, resources, *, status_prefix=READER_REQUESTS):
     if _pdf_ready(resources):
-        return _receipt({"state": "ready"}, paper_id=paper_id)
-    return paper_status(config, paper_id)
+        return _receipt({"state": "ready"}, paper_id=paper_id, status_prefix=status_prefix)
+    return paper_status(config, paper_id, status_prefix=status_prefix)
 
 
 def _response(value, *, ensure=False):
@@ -267,10 +267,15 @@ def acquisition_routes(catalog):
             if not isinstance(data, dict) or type(data.get("retry", False)) is not bool:
                 raise AcquisitionError("invalid_request", 422)
             retry = data.get("retry", False)
+            agent = request.url.path.startswith("/api/agent/v1/")
             resources = paper.get("resources") or {}
             if _pdf_ready(resources) and not retry:
-                return _response({**_receipt({"state": "ready"}, paper_id=paper_id), "resources": resources})
-            agent = request.url.path.startswith("/api/agent/v1/")
+                if agent:
+                    from .cnki_agent import agent_resource_summary
+                    resources = agent_resource_summary(resources, paper_id)
+                return _response({**_receipt({"state": "ready"}, paper_id=paper_id,
+                                             status_prefix=AGENT_REQUESTS if agent else READER_REQUESTS),
+                                  "resources": resources})
             value = await run_in_threadpool(ensure_paper, catalog.config, paper, retry=retry,
                                             origin="agent" if agent else "reader",
                                             status_prefix=AGENT_REQUESTS if agent else READER_REQUESTS)

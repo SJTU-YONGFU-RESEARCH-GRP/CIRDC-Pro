@@ -61,7 +61,7 @@ def _safe_existing(root, target):
 
 
 def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_output=None, mineru_config=None,
-                 fulltext_sqlite_path=None):
+                 fulltext_sqlite_path=None, resource_index_path=None):
     """Publish manifest last. A failure never replaces an earlier good bundle.
 
     The builder produces a Stage-4 patch but never writes metadata databases.
@@ -89,6 +89,9 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
     root = Path(raw_root).expanduser().resolve()
     target = root / "papers" / db_code / safe_item_key(item_key)
     _safe_existing(root, target)
+    from ..cnki_resource_index import _dir_stat_snapshot, upsert_bundle_projection
+    # Capture the namespace before mkdir, the lock and staging change its mtime.
+    before_publish = _dir_stat_snapshot(root)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_name(target.name + ".lock")
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -216,6 +219,8 @@ def build_bundle(source, raw_root, paper, *, converter_config=None, mineru_outpu
                 if not render_target.exists():
                     os.replace(stage / "derived" / render_id, render_target)
                 os.replace(stage / "manifest.json", target / "manifest.json")
+        upsert_bundle_projection(root, target, manifest, projection_path=resource_index_path,
+                                 publication=(before_publish, db_code, old is None))
         if fulltext_sqlite_path and paper_id is not None:
             from ..cnki_fulltext import index_bundle
             index_bundle(fulltext_sqlite_path, target, paper_id=paper_id)

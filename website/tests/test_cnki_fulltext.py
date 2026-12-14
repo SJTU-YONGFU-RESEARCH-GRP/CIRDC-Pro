@@ -89,6 +89,47 @@ def test_builder_hook_and_manifest_only_sync(reading, tmp_path):
     assert ft.fulltext_path({"raw_root": str(tmp_path)}) == tmp_path / "cnki-fulltext.sqlite"
 
 
+def test_passage_identity_after_catalog_id_reuse(library):
+    catalog, _, _, version = library
+    ft.sync(catalog.config)
+    with sqlite3.connect(catalog.config["index_path"]) as db:
+        db.execute("UPDATE documents SET cnki_id='CDFD:replacement.nh' WHERE id=1")
+    assert ft.paper_passages(catalog.config, 1, q="带隙基准")["version"] == version
+    for query in ("带隙基准", ""):
+        result = catalog.passages(1, q=query, limit=1)
+        assert result["state"] == "not_indexed" and result["version"] is None
+        assert result["items"] == [] and result["total"] == 0 and result["next_offset"] is None
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError, RuntimeError])
+def test_sync_missing_or_unreadable_papers(library, monkeypatch, error):
+    catalog, first, second, version = library
+    config = catalog.config
+    ft.sync(config)
+    before = ft.status(config)
+    hits = catalog.passages(1, q="带隙基准")
+    assert hits["total"] == 4
+    monkeypatch.setattr(ft, "now", lambda: "unexpected update")
+    if error in (FileNotFoundError, RuntimeError):
+        first.parents[1].rename(first.parents[1].with_name("offline"))
+        if error is RuntimeError:
+            first.parents[1].mkdir()
+    else:
+        _rehash(first, version, "content.html", b"<p>replacement</p>")
+        scandir = os.scandir
+
+        def denied(path):
+            if path == second.parent:
+                raise PermissionError(path)
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", denied)
+    with pytest.raises(error):
+        ft.sync(config, force=True)
+    assert ft.status(config) == before
+    assert catalog.passages(1, q="带隙基准") == hits
+
+
 def test_search_filter_order_and_parity(library):
     catalog, _, _, version = library
     ft.sync(catalog.config)

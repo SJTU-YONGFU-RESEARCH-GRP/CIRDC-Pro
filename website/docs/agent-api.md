@@ -220,16 +220,68 @@ failure/caching tests; never acquire papers to validate a version check.
 
 Accepted work survives disconnects and restarts. Poll the original receipt; failures are diagnostics, not an acquisition lifetime limit. PDF ready and confirmed unavailable are normal terminal outcomes. Use wait_seconds=0 for submission bursts. Stable client_id and channel provide fair scheduling between API callers and browser users.
 
+## Three-tier authentication boundary and unified capability contract
+
+The website enforces three strict authentication tiers inside `Guard` without relaxing
+reader sessions or exposing administrator endpoints:
+
+1. **Public Agent API & MCP (`/api/agent/v1/*`)**: Unauthenticated, credential-free
+   CORS, session cookies ignored, and strictly read-only (`GET`/`HEAD`) except for an
+   explicit `POST` allowlist enforced with bounded request bodies:
+   - `POST /api/agent/v1/mcp` (65,536 bytes)
+   - `POST /api/agent/v1/papers/{number}/ensure` (4,096 bytes)
+   - `POST /api/agent/v1/cnki/papers/{paper_id}/ensure` (1,024 bytes)
+   - `POST /api/agent/v1/arxiv/papers/{paper_id}/versions/{version}/ensure` (1,024 bytes, only when `arxiv-resources` is enabled)
+   Search endpoints (`/api/agent/v1/papers`, `/api/agent/v1/search`,
+   `/api/agent/v1/arxiv/papers`, `/api/agent/v1/cnki/papers`) apply the same search
+   rate limit as the browser reader.
+2. **Browser Reader API (`/api/papers`, `/api/arxiv/*`, `/api/cnki/*`, `/api/resources/*`, `/api/search/unified`, `/api/me/*`)**:
+   Controlled by `CIRDC_WEB_READER_AUTH` (`required` by default). When `required`,
+   anonymous requests return `401 authentication_required`; personal `/api/me/*`
+   routes always require an authenticated reader session.
+3. **Administrator listener (`/admin/*`, `/api/admin/*`)**: Bound to its own
+   loopback-only listener with administrator authentication; the reader listener
+   always returns `404` and neither Agent REST nor MCP can dispatch to `/api/admin/*`
+   or `/api/me/*`.
+
+All source-specific Agent endpoints live under `/api/agent/v1`:
+
+- **IEEE**: `/api/agent/v1` (`/papers`, `/papers/{number}`, `/ensure`, `/requests/{request_id}`, `/content`, `/pdf`, `/assets/{asset_id}`).
+- **arXiv** (when `CIRDC_ARXIV_READER_CONFIG` is configured): `/api/agent/v1/arxiv`
+  read-only catalog routes (`/papers`, `/overview`, `/resolve`, `/papers/{paper_id}`,
+  `/papers/{paper_id}/versions`), plus four delegated resource routes
+  (`/papers/{paper_id}/versions/{version}/resources`, `.../content`, `POST .../ensure`,
+  `/requests/{request_id}`) only when the `arxiv-resources` provider is enabled.
+- **CNKI** (when `CIRDC_CNKI_READER_CONFIG` is configured): `/api/agent/v1/cnki`
+  read-only routes (`/papers`, `/overview`, `/resolve`, `/advisors`,
+  `/papers/{paper_id}`, `/references`, `/references/{order}`, `/resources`, `/content`,
+  `/passages`, `/cited-by`, `/files/pdf`, `/assets/{asset_id}`) with
+  `acquisition.status_url` pointing to `/api/agent/v1/cnki/requests/...`, plus
+  `POST /api/agent/v1/cnki/papers/{paper_id}/ensure` and
+  `GET /api/agent/v1/cnki/requests/{request_id}` (returning `503` when no coordinator
+  is configured).
+
+`GET /api/agent/v1/capabilities`, MCP `tools/list`, and `/api/agent/v1/openapi.json`
+all derive from the same live `AgentAPI.describe_capabilities()` snapshot:
+`sources.cnki.ensure` is `true` (and CNKI acquisition MCP tools / OpenAPI operations
+are advertised) only when a loopback CNKI coordinator is configured; arXiv resource
+MCP tools and OpenAPI paths are advertised only when both the arXiv catalog and
+`arxiv-resources` provider are enabled. Every MCP tool dispatches strictly inside
+`/api/agent/v1/*`, and `/api/agent/v1/search` returns `detail_url` links inside
+`/api/agent/v1/*`.
+
 ## Research Skill 1.2.0: IEEE and arXiv
 
-The canonical `cirdc-research` release now supports both sources without changing
+The canonical `cirdc-research` release supports IEEE, arXiv and CNKI without changing
 existing IEEE commands or installation settings. `capabilities.sources` advertises
-source configuration; older sites without that field remain IEEE-compatible.
+source configuration and each source's `/api/agent/v1` `api_base` and `ensure` state;
+older sites without that field remain IEEE-compatible.
 arXiv uses its own internal paper ID, integer paper version and render identity,
-with HTTP paths under `/api/arxiv` and source-specific MCP tools on the existing
-MCP connection. The Skill's `references/arxiv.md` contains routing, state handling,
-CLI examples and cached original-file downloads. A configured source does not
-prove its metadata index or full-text coverage is complete.
+with Agent HTTP paths under `/api/agent/v1/arxiv` (and browser reader paths under
+`/api/arxiv`) plus source-specific MCP tools on the existing MCP connection. The
+Skill's `references/arxiv.md` contains routing, state handling, CLI examples and
+cached original-file downloads. A configured source does not prove its metadata index
+or full-text coverage is complete.
 
 arXiv's cached `/content` response uses the existing block-pagination contract,
 pins cursors to paper version/render/hash, and validates source-specific asset

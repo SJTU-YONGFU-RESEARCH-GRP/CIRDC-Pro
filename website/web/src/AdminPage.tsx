@@ -1,6 +1,6 @@
 import {useEffect,useState,type ReactNode} from 'react';
 import {t,locale,stageLabel,auditLabel} from './i18n';
-import {api} from './api';
+import {api,ApiError} from './api';
 import {fmt,time,statusNames} from './format';
 import Icon,{type IconName} from './Icon';
 import {ResourceSettings} from './ResourceSettings';
@@ -17,9 +17,20 @@ function sectionFromHash():Section{const value=location.hash.slice(1) as Section
 type Confirm={key:string;label:string;run:()=>Promise<void>};
 
 /** One button that asks again before an action that changes jobs or accounts. */
-function ConfirmButton({id,confirm,setConfirm,label,confirmLabel,disabled,primary,onConfirm}:{id:string;confirm:Confirm|null;setConfirm:(value:Confirm|null)=>void;label:string;confirmLabel:string;disabled?:boolean;primary?:boolean;onConfirm:()=>Promise<void>}){
- if(confirm?.key===id)return <span className="admin-confirm" role="group" aria-label={confirmLabel}><button type="button" className="danger" disabled={disabled} onClick={()=>{setConfirm(null);void onConfirm();}}>{confirmLabel}</button><button type="button" onClick={()=>setConfirm(null)}>{t('取消')}</button></span>;
- return <button type="button" className={primary?'primary':undefined} disabled={disabled} onClick={()=>setConfirm({key:id,label:confirmLabel,run:onConfirm})}>{label}</button>;
+function ConfirmButton({id,confirm,setConfirm,label,confirmLabel,disabled,primary,describedBy,onConfirm}:{id:string;confirm:Confirm|null;setConfirm:(value:Confirm|null)=>void;label:string;confirmLabel:string;disabled?:boolean;primary?:boolean;describedBy?:string;onConfirm:()=>Promise<void>}){
+ if(confirm?.key===id)return <span className="admin-confirm" role="group" aria-label={confirmLabel}><button type="button" className="danger" disabled={disabled} aria-describedby={describedBy} onClick={()=>{setConfirm(null);void onConfirm();}}>{confirmLabel}</button><button type="button" onClick={()=>setConfirm(null)}>{t('取消')}</button></span>;
+ return <button type="button" className={primary?'primary':undefined} disabled={disabled} aria-describedby={describedBy} onClick={()=>setConfirm({key:id,label:confirmLabel,run:onConfirm})}>{label}</button>;
+}
+function compatibilityNotice(compat:any,coordinatorManaged:boolean):string{
+ if(coordinatorManaged||compat?.code==='coordinator_managed')return t('当前由协调器统一托管维护任务，网页兼容引擎不可执行启动、恢复或重试；请改用采集与补全面板或根维护引擎。');
+ if(!compat||compat.executable)return '';
+ if(compat.owner==='historical_repair'||compat.code==='historical_repair_job')return t('该作业属于历史修复或受控模式任务，归属冻结运行环境 / 协调器，网页兼容引擎禁止接管。');
+ if(compat.code==='collecting_run')return t('该作业当前处于分布式采集状态，归属根维护引擎 / 协调器，网页兼容引擎不可接管。');
+ if(compat.code==='unsupported_stage')return t('该作业阶段超出网页兼容引擎支持范围，归属根维护引擎 / 协调器，网页管理端仅支持只读查看。');
+ if(compat.code==='unsupported_task_kinds')return t('该作业包含网页兼容引擎不支持的任务类型，归属根维护引擎，请在根维护引擎中恢复或重试。');
+ if(compat.code==='dirty_exports')return t('该作业存在根维护引擎延迟导出记录，归属根维护引擎，网页兼容引擎不可接管或标记完成。');
+ if(compat.code==='unsupported_workers'||compat.code==='root_engine_params'||compat.code==='unsupported_params'||compat.owner==='root_engine')return t('该作业使用根维护引擎专有参数或多并发配置，归属根维护引擎，请在根维护引擎中恢复或重试。');
+ return t('该作业超出网页兼容引擎可执行范围，网页管理端仅保留只读查询，请在对应维护引擎中操作。');
 }
 function Summary({label,value,state,detail,onOpen}:{label:string;value:ReactNode;state?:string;detail?:ReactNode;onOpen?:()=>void}){
  return <section className="panel admin-summary"><h3>{label}</h3><div className="admin-summary-value">{value}{state&&<Badge state={state}/>}</div>{detail&&<p className="muted">{detail}</p>}{onOpen&&<button type="button" className="text-button" onClick={onOpen}>{t('查看')}<Icon name="right"/></button>}</section>;
@@ -28,11 +39,11 @@ function Summary({label,value,state,detail,onOpen}:{label:string;value:ReactNode
 export default function AdminPage({current}:{current?:string}){
  const [section,setSection]=useState<Section>(sectionFromHash),[jobs,setJobs]=useState<any[]|null>(null),[selected,setSelected]=useState(''),[job,setJob]=useState<any>(),[index,setIndex]=useState<Index>();
  const [error,setError]=useState(''),[notice,setNotice]=useState<{key:string;values?:Record<string,string>}|null>(null),[busy,setBusy]=useState(false),[log,setLog]=useState(''),[diagnostics,setDiagnostics]=useState<any>(),[preview,setPreview]=useState<any>();
- const [params,setParams]=useState({stage:'all',publication:'',year:''}),[users,setUsers]=useState<any[]|null>(null),[events,setEvents]=useState<any[]|null>(null),[maintenance,setMaintenance]=useState<any>();
+ const [params,setParams]=useState({stage:'all',publication:'',year:''}),[users,setUsers]=useState<any[]|null>(null),[events,setEvents]=useState<any[]|null>(null),[maintenance,setMaintenance]=useState<any>(),[maintenanceManaged,setMaintenanceManaged]=useState(false);
  const [username,setUsername]=useState(''),[newPassword,setNewPassword]=useState(''),[filter,setFilter]=useState(''),[confirm,setConfirm]=useState<Confirm|null>(null);
  async function refresh(){try{
   const [j,o]=await Promise.all([api('/api/admin/runs'),api('/api/admin/overview')]);
-  setJobs(j.items);setIndex(o.index);
+  setJobs(j.items);setMaintenanceManaged(Boolean(j.maintenance_managed));setIndex(o.index);
   const id=selected||j.items[0]?.id;
   if(id){setSelected(id);setJob(await api('/api/admin/runs/'+id));}else setJob(undefined);
  }catch(e){setError((e as Error).message);}}
@@ -46,12 +57,24 @@ export default function AdminPage({current}:{current?:string}){
   if(action==='plan')setPreview(r);
   else if(action==='doctor')setDiagnostics(r);
   else{setNotice({key:t('作业已提交：{id}'),values:{id:r.run_id||selected}});setPreview(undefined);await refresh();}
- }catch(e){setError((e as Error).message);}finally{setBusy(false);}}
+ }catch(e){
+  const compatCodes=new Set(['coordinator_managed','historical_repair_job','collecting_run','unsupported_stage','unsupported_task_kinds','dirty_exports','unsupported_workers','root_engine_params','unsupported_params']);
+  if(e instanceof ApiError&&e.value?.code&&compatCodes.has(e.value.code)){
+   const reason=compatibilityNotice({executable:false,code:e.value.code,owner:e.value.owner},e.value.code==='coordinator_managed');
+   setError(reason||e.message);
+  }else setError((e as Error).message);
+ }finally{setBusy(false);}}
  async function userAction(action:string,name=username,active?:boolean){setError('');setNotice(null);try{
   await api('/api/admin/users/'+action,'POST',{username:name,password:newPassword,...(active!==undefined?{active}:{})});
   setNewPassword('');setNotice({key:t('账户操作已完成。')});await accounts();
  }catch(e){setError((e as Error).message);}}
- const running=!!job&&['running','queued'].includes(job.status),latest=jobs?.[0];
+ const coordinatorManaged=maintenanceManaged||Boolean(maintenance&&maintenance.state!=='disabled'&&maintenance.service);
+ const running=!!job&&['running','queued'].includes(job.status)&&job.observed_status!=='interrupted',latest=jobs?.[0];
+ const jobIncompatible=Boolean((job?.compatibility&&!job.compatibility.executable)||coordinatorManaged);
+ const jobCompatText=jobIncompatible?compatibilityNotice(job?.compatibility,coordinatorManaged):'';
+ const startCompatText=coordinatorManaged?compatibilityNotice({executable:false,code:'coordinator_managed',owner:'coordinator'},true):'';
+ const resumeDisabled=busy||running||jobIncompatible||job?.actions?.resume?.executable===false;
+ const retryDisabled=busy||running||jobIncompatible||job?.actions?.retry?.executable===false;
  const failing=(jobs||[]).filter(j=>['failed','blocked','interrupted'].includes(j.status)).length;
  const visibleUsers=(users||[]).filter(u=>!filter||u.username.includes(filter.trim().toLowerCase()));
  const title=sections.find(([key])=>key===section)![1];
@@ -75,8 +98,9 @@ export default function AdminPage({current}:{current?:string}){
      <label>{t('刊会编号')}<input inputMode="numeric" value={params.publication} placeholder={t('留空表示全部')} onChange={e=>{setParams({...params,publication:e.target.value});setPreview(undefined);}}/></label>
      <label>{t('年份')}<input type="number" value={params.year} placeholder={t('留空表示全部')} onChange={e=>{setParams({...params,year:e.target.value});setPreview(undefined);}}/></label>
      <button className="wide" disabled={busy} onClick={()=>void operation('plan')}>{t('预览更新范围')}</button>
+     {startCompatText&&<p id="admin-start-compat-reason" className="hint">{startCompatText}</p>}
      {preview&&<><div className="preview"><p><span>{t('范围：')}</span>{params.publication||t('全部刊会')} / {params.year||t('全部年份')} / {stageLabel(params.stage)}</p><p>{t('期刊 ')}{fmt(preview.journals)}{t(' · 会议系列 ')}{fmt(preview.conference_series)}</p><p>{t('历史元数据文件 ')}{fmt(preview.existing_article_files)}</p></div>
-      <ConfirmButton id="update" confirm={confirm} setConfirm={setConfirm} primary disabled={busy} label={t('按此范围启动后台作业')} confirmLabel={t('确认启动后台作业')} onConfirm={()=>operation('update')}/></>}
+      <ConfirmButton id="update" confirm={confirm} setConfirm={setConfirm} primary disabled={busy||coordinatorManaged} describedBy={startCompatText?'admin-start-compat-reason':undefined} label={t('按此范围启动后台作业')} confirmLabel={t('确认启动后台作业')} onConfirm={()=>operation('update')}/></>}
     </section>
     <section className="panel jobs-list"><h2>{t('最近作业')}</h2>{jobs===null?<p className="muted" role="status">{t('正在读取…')}</p>:!jobs.length?<p className="muted">{t('暂无更新作业。')}</p>:jobs.map(j=><button key={j.id} type="button" className={'job-option '+(j.id===selected?'selected':'')} aria-pressed={j.id===selected} onClick={()=>{setSelected(j.id);setLog('');setConfirm(null);}}><span className="job-option-top"><Badge state={j.status}/><small>{time(j.created_at)}</small></span><code>{j.id}</code></button>)}</section>
    </aside><section className="panel job-detail"><div className="section-heading"><h2>{t('作业详情')}</h2>{job&&<Badge state={job.observed_status||job.status}/>}</div>{job?<>
@@ -84,9 +108,10 @@ export default function AdminPage({current}:{current?:string}){
     <div className="job-counts">{['done','pending','failed','blocked','deferred'].map(k=><div key={k} className={'job-count job-count-'+k}><span>{t(statusNames[k]||k)}</span><strong>{fmt(job.counts?.[k])}</strong></div>)}</div>
     <p className="hint">{t('单位：任务数')}</p>
     {job.error&&<div className="error-box">{t(job.error)}</div>}
+    {jobCompatText&&<p id="admin-job-compat-reason" className="hint">{jobCompatText}</p>}
     <div className="actions">
-     <ConfirmButton id="resume" confirm={confirm} setConfirm={setConfirm} disabled={busy||running} label={t('恢复待办任务')} confirmLabel={t('确认恢复待办任务')} onConfirm={()=>operation('resume')}/>
-     <ConfirmButton id="retry" confirm={confirm} setConfirm={setConfirm} disabled={busy||running} label={t('重试失败 / 受限任务')} confirmLabel={t('确认重试失败 / 受限任务')} onConfirm={()=>operation('retry')}/>
+     <ConfirmButton id="resume" confirm={confirm} setConfirm={setConfirm} disabled={resumeDisabled} describedBy={jobCompatText?'admin-job-compat-reason':undefined} label={t('恢复待办任务')} confirmLabel={t('确认恢复待办任务')} onConfirm={()=>operation('resume')}/>
+     <ConfirmButton id="retry" confirm={confirm} setConfirm={setConfirm} disabled={retryDisabled} describedBy={jobCompatText?'admin-job-compat-reason':undefined} label={t('重试失败 / 受限任务')} confirmLabel={t('确认重试失败 / 受限任务')} onConfirm={()=>operation('retry')}/>
      <button onClick={()=>void api('/api/admin/runs/'+selected+'/logs').then(r=>setLog(r.log)).catch(e=>setError(e.message))}>{t('读取运行日志')}</button>
     </div>
     <details><summary>{t('已导入 / 已抓取记录统计')}</summary><pre>{JSON.stringify(job.stats,null,2)}</pre></details>

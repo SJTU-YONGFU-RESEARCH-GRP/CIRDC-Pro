@@ -479,6 +479,26 @@ def approximate_papers(db, query_plan):
     return papers, len(rows) > APPROXIMATE_LIMIT
 
 
+def _body_query_key(params, *, bind_limit=False):
+    # Unified search replays the same boundary with a larger window after a
+    # partially consumed page. Neither a keyset nor an offset depends on its size.
+    fields = {k: str(v) for k, v in params.items() if k not in ('cursor', 'totals')}
+    if not bind_limit:
+        fields.pop('limit', None)
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _body_cursor(params, key):
+    try:
+        token = json.loads(base64.urlsafe_b64decode(str(params['cursor']) + '==='))
+        # Existing single-source cursors included the original request's limit.
+        if token['query'] != key and token['query'] != _body_query_key(params, bind_limit=True):
+            raise ValueError()
+        return token
+    except (ValueError, KeyError, TypeError):
+        raise ValueError('Invalid page cursor') from None
+
+
 def search_body(params):
     """Papers whose indexed body passages match; exact totals, cursor pages, metadata filters."""
     from .index import filter_clauses, metadata as index_metadata, validate_year_range
@@ -512,8 +532,7 @@ def search_body(params):
     if not query or not coverage['enabled']:
         return {**empty, 'query': {'terms': terms}}
     query_plan = plan(query, terms)
-    key = hashlib.sha256(json.dumps({k: str(v) for k, v in sorted(params.items()) if k not in ('cursor', 'totals')},
-                                    sort_keys=True).encode()).hexdigest()[:16]
+    key = _body_query_key(params)
     relevance = view == 'top' or order == 'relevance'
     with closing(connect('search.sqlite', read_only=True)) as db:
         db.execute('ATTACH DATABASE ? AS ft', (path().absolute().as_uri() + '?mode=ro',))
@@ -549,13 +568,9 @@ def search_body(params):
             total = None if totals == 'defer' else len(rows)
             start = 0
             if view == 'all' and params.get('cursor'):
-                try:
-                    token = json.loads(base64.urlsafe_b64decode(str(params['cursor']) + '==='))
-                    if token['query'] != key or type(token['offset']) is not int or token['offset'] < 0:
-                        raise ValueError()
-                    start = token['offset']
-                except (ValueError, KeyError, TypeError, json.JSONDecodeError):
-                    raise ValueError('Invalid page cursor') from None
+                start = _body_cursor(params, key).get('offset')
+                if type(start) is not int or start < 0:
+                    raise ValueError('Invalid page cursor')
             if view == 'all' and start + size < len(rows):
                 cursor = base64.urlsafe_b64encode(json.dumps({'query': key, 'offset': start + size}).encode()).decode().rstrip('=')
             rows = [] if totals == 'only' else rows[start:start + size]
@@ -564,17 +579,15 @@ def search_body(params):
             total = None if totals == 'defer' else db.execute(count_sql, (expression, *args)).fetchone()[0]
             page_clauses, page_args = list(clauses), list(args)
             if view == 'all' and params.get('cursor'):
+                token = _body_cursor(params, key)
                 try:
-                    token = json.loads(base64.urlsafe_b64decode(str(params['cursor']) + '==='))
-                    if token['query'] != key:
-                        raise ValueError()
                     if relevance:
                         page_clauses.append('(h.matches<? OR (h.matches=? AND d.number>?))')
                         page_args += [int(token['matches']), int(token['matches']), str(token['number'])]
                     else:
                         page_clauses.append('(d.year<? OR (d.year=? AND (d.order_number<? OR (d.order_number=? AND d.number<?))))')
                         page_args += [int(token['year']), int(token['year']), str(token['order_number']), str(token['order_number']), str(token['number'])]
-                except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                except (ValueError, KeyError, TypeError):
                     raise ValueError('Invalid page cursor') from None
             sort = 'h.matches DESC,d.number' if relevance else 'd.year DESC,d.order_number DESC,d.number DESC'
             limit = TOP_CANDIDATES if view == 'top' else size + 1

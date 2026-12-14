@@ -8,7 +8,7 @@ import threading
 import time
 
 from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response
-from starlette.routing import Route
+from starlette.routing import Match, Route
 
 from .access import ENSURE_REQUESTS_PER_MINUTE, SEARCH_REQUESTS_PER_SECOND, SearchRateLimiter
 from .agent_documents import DocumentError, decode_cursor, page_document
@@ -139,8 +139,10 @@ def result_status(values):
 
 
 class AgentAPI:
-    def __init__(self, resources, papers, paper, unified=None):
+    def __init__(self, resources, papers, paper, unified=None, *, arxiv_catalog=None, cnki_catalog=None):
         self.resources, self.papers, self.paper, self.unified = resources, papers, paper, unified
+        self.arxiv_catalog = arxiv_catalog
+        self.cnki_catalog = cnki_catalog
         self._lifecycle_lock = threading.Lock()
         self._lifespans = 0
         self._closed = False
@@ -180,34 +182,68 @@ class AgentAPI:
         value.pop('resource_notice', None)
         return value
 
+    def has_arxiv_resources(self):
+        return any(getattr(p, 'identifier', None) == 'arxiv-resources'
+                   for p in getattr(self.resources, 'providers', []))
+
+    def describe_capabilities(self):
+        from . import cnki_acquisition
+        support = {}
+        for kind in ('content', 'pdf'):
+            try:
+                support[kind] = {'enabled': self.provider(kind) is not None}
+            except Exception:
+                support[kind] = {'enabled': False, 'reason': 'provider_unavailable'}
+        ieee_ensure = bool(support['content'].get('enabled') or support['pdf'].get('enabled'))
+        has_arxiv_resources = self.has_arxiv_resources()
+        arxiv_enabled = self.arxiv_catalog is not None
+        arxiv_ensure = bool(arxiv_enabled and has_arxiv_resources)
+        sources = {
+            'ieee': {
+                'enabled': True,
+                'api_base': PREFIX,
+                'ensure': ieee_ensure,
+                'read_only': not ieee_ensure,
+            },
+            'arxiv': {
+                'enabled': arxiv_enabled,
+                'api_base': PREFIX + '/arxiv',
+                'versioned': True,
+                'resources_enabled': has_arxiv_resources,
+                'ensure': arxiv_ensure,
+                'read_only': not arxiv_ensure,
+            },
+        }
+        if self.cnki_catalog is not None:
+            cnki_ensure = bool(cnki_acquisition.is_configured(getattr(self.cnki_catalog, 'config', None)))
+            sources['cnki'] = {
+                'enabled': True,
+                'api_base': PREFIX + '/cnki',
+                'ensure': cnki_ensure,
+                'read_only': not cnki_ensure,
+            }
+        return {
+            'authentication': 'none',
+            'resources': support,
+            'sources': sources,
+            'unified_search': self.unified is not None,
+            **({'unified_search_url': PREFIX + '/search'} if self.unified is not None else {}),
+            'formats': ['markdown', 'text', 'html'],
+            'resource_contract_version': 2,
+            'limits': {'wait_seconds_default': 10, 'wait_seconds_max': 30,
+                       'content_page_chars_default': 12000, 'content_page_chars_max': 48000,
+                       'search_requests_per_second': SEARCH_REQUESTS_PER_SECOND,
+                       'ensure_requests_per_minute': None,
+                       'ensure_overhead_seconds': OVERHEAD, 'read_timeout_seconds': READ_TIMEOUT,
+                       'status_timeout_seconds': OVERHEAD, 'submit_concurrency': SUBMIT_WORKERS, 'read_concurrency': READ_WORKERS},
+            'openapi_url': PREFIX + '/openapi.json', 'skill_url': SKILL_PATH + '/SKILL.md',
+            'mcp_url': PREFIX + '/mcp', 'mcp_transport': 'streamable-http',
+            'guide_url': '/developers/ai', 'instructions_url': '/llms.txt',
+            'scope': 'indexed_papers_only',
+        }
+
     async def capabilities(self, request):
-        def describe():
-            support = {}
-            for kind in ('content', 'pdf'):
-                try:
-                    support[kind] = {'enabled': self.provider(kind) is not None}
-                except Exception:
-                    support[kind] = {'enabled': False, 'reason': 'provider_unavailable'}
-            return support
-        return answer({'authentication': 'none', 'resources': await self.reads.call(describe),
-                       'sources': {**({'cnki': {'enabled': True, 'api_base': '/api/cnki', 'read_only': True}} if __import__('os').environ.get('CIRDC_CNKI_READER_CONFIG') else {}), 'ieee': {'enabled':True,'api_base':PREFIX},
-                                   'arxiv': {'enabled': bool(__import__('os').environ.get('CIRDC_ARXIV_READER_CONFIG')),
-                                             'api_base':'/api/arxiv','versioned':True,
-                                             'resources_enabled':any(getattr(p,'identifier',None)=='arxiv-resources' for p in getattr(self.resources,'providers',[]))}},
-                       'unified_search': self.unified is not None,
-                       **({'unified_search_url': PREFIX + '/search'} if self.unified is not None else {}),
-                       'formats': ['markdown', 'text', 'html'],
-                       'resource_contract_version':2,
-                       'limits': {'wait_seconds_default': 10, 'wait_seconds_max': 30,
-                                  'content_page_chars_default': 12000, 'content_page_chars_max': 48000,
-                                  'search_requests_per_second': SEARCH_REQUESTS_PER_SECOND,
-                                  'ensure_requests_per_minute': None,
-                                  'ensure_overhead_seconds': OVERHEAD, 'read_timeout_seconds': READ_TIMEOUT,
-                                  'status_timeout_seconds': OVERHEAD, 'submit_concurrency': SUBMIT_WORKERS, 'read_concurrency': READ_WORKERS},
-                       'openapi_url': PREFIX + '/openapi.json', 'skill_url': SKILL_PATH + '/SKILL.md',
-                       'mcp_url': PREFIX + '/mcp', 'mcp_transport': 'streamable-http',
-                       'guide_url': '/developers/ai', 'instructions_url': '/llms.txt',
-                       'scope': 'indexed_papers_only'})
+        return answer(await self.reads.call(self.describe_capabilities))
 
     async def search(self, request):
         result = await self.reads.call(self.papers, request)
@@ -227,9 +263,9 @@ class AgentAPI:
             item.pop('resources', None)
             item.pop('resource_notice', None)
             if item.get('source') == 'cnki' and item.get('paper_id') is not None:
-                item['detail_url'] = '/api/cnki/papers/' + str(item['paper_id'])
+                item['detail_url'] = PREFIX + '/cnki/papers/' + str(item['paper_id'])
             elif item.get('source') == 'arxiv' and item.get('paper_id') is not None:
-                item['detail_url'] = '/api/arxiv/papers/' + str(item['paper_id'])
+                item['detail_url'] = PREFIX + '/arxiv/papers/' + str(item['paper_id'])
             elif item.get('number') is not None:
                 item['detail_url'] = PREFIX + '/papers/' + str(item['number'])
         return answer(value, result.status_code)
@@ -438,7 +474,8 @@ class AgentAPI:
 
     async def openapi(self, request):
         from .agent_schema import specification
-        return JSONResponse(specification())
+        caps = await self.reads.call(self.describe_capabilities)
+        return JSONResponse(specification(capabilities=caps))
 
     async def skill(self, request):
         name = request.url.path.removeprefix(SKILL_PATH + '/')
@@ -491,6 +528,122 @@ class AgentAPI:
             ('/openapi.json', self.openapi, ['GET']),
             *(('/skills/cirdc-research/' + name, self.skill, ['GET']) for name in FILES)
         ]] + [Route('/llms.txt', self.instructions)]
+
+
+def _rewrite_arxiv_agent_urls(value):
+    if isinstance(value, list):
+        return [_rewrite_arxiv_agent_urls(item) for item in value]
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key == 'status_url' and isinstance(item, str) and item.startswith('/api/arxiv/requests/'):
+                out[key] = PREFIX + '/arxiv' + item.removeprefix('/api/arxiv')
+            else:
+                out[key] = _rewrite_arxiv_agent_urls(item)
+        return out
+    return value
+
+
+class _ArxivResourceDelegate:
+    """Safely delegate an allowlisted /api/agent/v1/arxiv/* route to the arxiv-resources provider."""
+
+    def __init__(self, target_route, *, rewrite_receipt_urls=True):
+        self.target_route = target_route
+        self.rewrite_receipt_urls = rewrite_receipt_urls
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get('path', '')
+        agent_prefix = PREFIX + '/arxiv'
+        if not path.startswith(agent_prefix + '/') or '..' in path.split('/'):
+            return await JSONResponse({'error': 'not_found'}, status_code=404)(scope, receive, send)
+        mapped_path = '/api/arxiv' + path.removeprefix(agent_prefix)
+        inner_scope = dict(scope, path=mapped_path, raw_path=mapped_path.encode('ascii'))
+        match, child_scope = self.target_route.matches(inner_scope)
+        if match != Match.FULL:
+            return await JSONResponse({'error': 'not_found'}, status_code=404)(scope, receive, send)
+        inner_scope.update(child_scope)
+        if not self.rewrite_receipt_urls:
+            return await self.target_route.handle(inner_scope, receive, send)
+
+        start_message = None
+        body_chunks = bytearray()
+        passthrough = False
+        max_buffer = 256 * 1024
+
+        async def wrapped_send(message):
+            nonlocal start_message, passthrough
+            if message['type'] == 'http.response.start':
+                content_type = next(
+                    (v.decode('latin1').lower() for k, v in message.get('headers', []) if k.lower() == b'content-type'),
+                    '',
+                )
+                if 'application/json' in content_type:
+                    start_message = message
+                    return
+                passthrough = True
+                await send(message)
+                return
+            if passthrough or start_message is None:
+                await send(message)
+                return
+            if message['type'] == 'http.response.body':
+                chunk = message.get('body', b'')
+                if len(body_chunks) + len(chunk) > max_buffer:
+                    passthrough = True
+                    await send(start_message)
+                    if body_chunks:
+                        await send({'type': 'http.response.body', 'body': bytes(body_chunks), 'more_body': True})
+                        body_chunks.clear()
+                    await send(message)
+                    return
+                body_chunks.extend(chunk)
+                if message.get('more_body'):
+                    return
+                raw = bytes(body_chunks)
+                try:
+                    parsed = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    await send(start_message)
+                    await send({'type': 'http.response.body', 'body': raw, 'more_body': False})
+                    return
+                rewritten = json.dumps(_rewrite_arxiv_agent_urls(parsed)).encode('utf-8')
+                headers = [(k, v) for k, v in start_message.get('headers', []) if k.lower() != b'content-length']
+                headers.append((b'content-length', str(len(rewritten)).encode('ascii')))
+                await send({**start_message, 'headers': headers})
+                await send({'type': 'http.response.body', 'body': rewritten, 'more_body': False})
+                return
+            await send(message)
+
+        await self.target_route.handle(inner_scope, receive, wrapped_send)
+
+
+def arxiv_resource_routes(resources, arxiv_catalog):
+    """Safely delegate the 4 public Agent arXiv resource routes to an enabled arxiv-resources provider."""
+    if arxiv_catalog is None:
+        return []
+    provider = next(
+        (p for p in getattr(resources, 'providers', []) if getattr(p, 'identifier', None) == 'arxiv-resources'),
+        None,
+    )
+    if provider is None or not callable(getattr(provider, 'routes', None)):
+        return []
+    provider_routes = list(provider.routes())
+    specs = [
+        ('/papers/{paper_id:int}/versions/{version:int}/resources', ['GET', 'HEAD'],
+         {'type': 'http', 'method': 'GET', 'path': '/api/arxiv/papers/1/versions/1/resources', 'root_path': ''}),
+        ('/papers/{paper_id:int}/versions/{version:int}/content', ['GET', 'HEAD'],
+         {'type': 'http', 'method': 'GET', 'path': '/api/arxiv/papers/1/versions/1/content', 'root_path': ''}),
+        ('/papers/{paper_id:int}/versions/{version:int}/ensure', ['POST'],
+         {'type': 'http', 'method': 'POST', 'path': '/api/arxiv/papers/1/versions/1/ensure', 'root_path': ''}),
+        ('/requests/{request_id}', ['GET', 'HEAD'],
+         {'type': 'http', 'method': 'GET', 'path': '/api/arxiv/requests/' + ('0' * 64), 'root_path': ''}),
+    ]
+    delegated = []
+    for suffix, methods, probe in specs:
+        target = next((route for route in provider_routes if route.matches(probe)[0] == Match.FULL), None)
+        if target is not None:
+            delegated.append(Route(PREFIX + '/arxiv' + suffix, _ArxivResourceDelegate(target), methods=methods))
+    return delegated
 
 
 class AgentCORS:

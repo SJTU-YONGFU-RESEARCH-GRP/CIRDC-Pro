@@ -1,7 +1,10 @@
 """OpenAPI is served from the same distribution as its implementation."""
 
 
-def specification():
+def specification(capabilities=None):
+    import os
+    from . import cnki_acquisition
+
     def parameter(name, kind='string', location='query', **schema):
         return {'name': name, 'in': location, 'required': location == 'path', 'schema': {'type': kind, **schema}}
 
@@ -56,30 +59,94 @@ def specification():
                                   '400': {'description': 'Invalid MCP message'},
                                   '413': {'description': 'Request body too large'}}}},
                 '/openapi.json': {'get': operation('openapi')}}}
-    spec['paths']['/search'] = {'get': operation('search_unified', [parameter(k) for k in (
-        'q', 'sources', 'field', 'sort', 'terms', 'venue', 'venue_any', 'category', 'cursor',
-        'degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext')]
-        + [parameter(k, 'integer') for k in ('limit', 'year_from', 'year_to')])}
-    if __import__('os').environ.get('CIRDC_CNKI_READER_CONFIG'):
+    if capabilities is not None:
+        sources = capabilities.get('sources') or {}
+        unified_enabled = capabilities.get('unified_search', True)
+        arxiv_cfg = sources.get('arxiv') or {}
+        arxiv_enabled = bool(arxiv_cfg.get('enabled'))
+        arxiv_resources = bool(arxiv_enabled and arxiv_cfg.get('resources_enabled'))
+        cnki_cfg = sources.get('cnki') or {}
+        cnki_enabled = bool(cnki_cfg.get('enabled'))
+        cnki_ensure = bool(cnki_enabled and cnki_cfg.get('ensure'))
+    else:
+        unified_enabled = True
+        arxiv_enabled = bool(os.environ.get('CIRDC_ARXIV_READER_CONFIG'))
+        arxiv_resources = False
+        cnki_profile = os.environ.get('CIRDC_CNKI_READER_CONFIG')
+        cnki_enabled = bool(cnki_profile)
+        cnki_ensure = bool(cnki_enabled and cnki_acquisition.is_configured(cnki_profile))
+
+    if unified_enabled:
+        spec['paths']['/search'] = {'get': operation('search_unified', [parameter(k) for k in (
+            'q', 'sources', 'field', 'sort', 'terms', 'venue', 'venue_any', 'category', 'cursor',
+            'degree', 'institution', 'advisor', 'major', 'clc', 'has_fulltext')]
+            + [parameter(k, 'integer') for k in ('limit', 'year_from', 'year_to')])}
+
+    if arxiv_enabled:
+        arxiv_paper_id = parameter('paper_id', 'integer', location='path', minimum=1)
+        arxiv_version = parameter('version', 'integer', location='path', minimum=1)
+        spec['paths'].update({
+            '/arxiv/papers': {'get': operation('search_arxiv', [parameter(k) for k in (
+                'q', 'field', 'sort', 'view', 'terms', 'category', 'cursor', 'totals', 'include_dates')]
+                + [parameter(k, 'integer') for k in ('limit', 'k', 'year_from', 'year_to')])},
+            '/arxiv/overview': {'get': operation('get_arxiv_overview')},
+            '/arxiv/resolve': {'get': operation('resolve_arxiv', [parameter('id')])},
+            '/arxiv/papers/{paper_id}': {'get': operation('get_arxiv_paper', [arxiv_paper_id])},
+            '/arxiv/papers/{paper_id}/versions': {'get': operation('get_arxiv_versions', [arxiv_paper_id])},
+        })
+        if arxiv_resources:
+            retry_body = {'type': 'object', 'additionalProperties': False,
+                          'properties': {'retry': {'type': 'boolean', 'default': False}}}
+            spec['paths'].update({
+                '/arxiv/papers/{paper_id}/versions/{version}/resources': {
+                    'get': operation('get_arxiv_resources', [arxiv_paper_id, arxiv_version])},
+                '/arxiv/papers/{paper_id}/versions/{version}/content': {
+                    'get': operation('read_arxiv_content', [arxiv_paper_id, arxiv_version,
+                        parameter('render_id'), parameter('cursor'),
+                        parameter('format', enum=['markdown', 'text', 'html'], default='markdown'),
+                        parameter('limit', 'integer', minimum=1000, maximum=48000, default=12000)])},
+                '/arxiv/papers/{paper_id}/versions/{version}/ensure': {
+                    'post': operation('ensure_arxiv_resources', [arxiv_paper_id, arxiv_version], retry_body)},
+                '/arxiv/requests/{request_id}': {
+                    'get': operation('get_arxiv_request', [parameter('request_id', location='path', pattern='^[0-9a-f]{64}$')])},
+            })
+
+    if cnki_enabled:
         paper_id = parameter('paper_id', 'integer', location='path', minimum=1)
-        cnki_paths = {
-            '/papers': operation('search_cnki', [parameter(k) for k in (
+        order = parameter('order', 'integer', location='path', minimum=1)
+        spec['paths'].update({
+            '/cnki/papers': {'get': operation('search_cnki', [parameter(k) for k in (
                 'q', 'field', 'sort', 'terms', 'degree', 'institution', 'advisor', 'major', 'clc',
-                'has_fulltext', 'cursor')] + [parameter(k, 'integer') for k in ('limit', 'year_from', 'year_to')]),
-            '/resolve': operation('resolve_cnki', [parameter('id')]),
-            '/advisors': operation('get_cnki_advisors', [parameter(k) for k in ('institution', 'q', 'degree')]
-                                   + [parameter('limit', 'integer')]),
-            '/papers/{paper_id}': operation('get_cnki_paper', [paper_id]),
-            '/papers/{paper_id}/references': operation('get_cnki_references', [paper_id, parameter('version'),
-                parameter('offset', 'integer'), parameter('limit', 'integer')]),
-            '/papers/{paper_id}/resources': operation('get_cnki_resources', [paper_id]),
-            '/papers/{paper_id}/content': operation('read_cnki_content', [paper_id, parameter('version'),
+                'has_fulltext', 'cursor')] + [parameter(k, 'integer') for k in ('limit', 'year_from', 'year_to')])},
+            '/cnki/overview': {'get': operation('get_cnki_overview')},
+            '/cnki/resolve': {'get': operation('resolve_cnki', [parameter('id')])},
+            '/cnki/advisors': {'get': operation('get_cnki_advisors', [parameter(k) for k in ('institution', 'q', 'degree')]
+                                   + [parameter('limit', 'integer')])},
+            '/cnki/papers/{paper_id}': {'get': operation('get_cnki_paper', [paper_id])},
+            '/cnki/papers/{paper_id}/references': {'get': operation('get_cnki_references', [paper_id, parameter('version'),
+                parameter('offset', 'integer'), parameter('limit', 'integer')])},
+            '/cnki/papers/{paper_id}/references/{order}': {'get': operation('get_cnki_reference', [paper_id, order, parameter('version')])},
+            '/cnki/papers/{paper_id}/passages': {'get': operation('get_cnki_passages', [paper_id, parameter('q'), parameter('terms'),
+                parameter('offset', 'integer'), parameter('limit', 'integer')])},
+            '/cnki/papers/{paper_id}/cited-by': {'get': operation('get_cnki_cited_by', [paper_id])},
+            '/cnki/papers/{paper_id}/resources': {'get': operation('get_cnki_resources', [paper_id])},
+            '/cnki/papers/{paper_id}/content': {'get': operation('read_cnki_content', [paper_id, parameter('version'),
                 parameter('cursor'), parameter('format', enum=['markdown', 'text', 'html']),
-                parameter('limit', 'integer', minimum=1000, maximum=48000)]),
-        }
-        for path, get in cnki_paths.items():
-            get['servers'] = [{'url': '/'}]
-            spec['paths']['/api/cnki' + path] = {'get': get}
+                parameter('limit', 'integer', minimum=1000, maximum=48000)])},
+            '/cnki/papers/{paper_id}/files/pdf': {
+                method: operation(('download' if method == 'get' else 'check') + '_cnki_pdf', [paper_id], binary='application/pdf')
+                for method in ('get', 'head')},
+            '/cnki/papers/{paper_id}/assets/{asset_id}': {'get': operation('read_cnki_asset', [paper_id,
+                parameter('asset_id', location='path'), {**parameter('version'), 'required': True}], binary='application/octet-stream')},
+        })
+        if cnki_ensure:
+            retry_body = {'type': 'object', 'additionalProperties': False,
+                          'properties': {'retry': {'type': 'boolean', 'default': False}}}
+            spec['paths'].update({
+                '/cnki/papers/{paper_id}/ensure': {'post': operation('ensure_cnki_resources', [paper_id], retry_body)},
+                '/cnki/requests/{request_id}': {'get': operation('get_cnki_request',
+                    [parameter('request_id', location='path', pattern='^[A-Za-z0-9_-]{1,128}$')])},
+            })
     string = {'type': 'string'}
     nullable_string = {'type': ['string', 'null']}
     integer = {'type': 'integer'}
@@ -118,6 +185,7 @@ def specification():
         'SearchResult': obj({'items': {'type': 'array', 'items': {'type': 'object'}}, 'total': {'type': ['integer', 'null']},
             'next_cursor': nullable_string, 'partial': {'type': 'boolean'}}, ['items']),
         'Capabilities': obj({'authentication': {'const': 'none'}, 'resources': {'type': 'object'},
+            'sources': {'type': 'object'},
             'formats': {'type': 'array', 'items': string}, 'limits': {'type': 'object'},
             'openapi_url': string, 'skill_url': string, 'mcp_url': string, 'mcp_transport': {'const': 'streamable-http'},
             'guide_url': string, 'instructions_url': string,
@@ -142,5 +210,7 @@ def specification():
                 op['responses'][code]['headers'] = {'Retry-After': {'schema': integer}}
             if op['operationId'] in ('ensure_resources', 'get_request'):
                 op['responses']['202']['content']['application/json']['schema'] = ref('Receipt')
+                op['responses']['202']['headers'] = {'Retry-After': {'schema': integer, 'description': 'Suggested poll interval in seconds'}}
+            elif op['operationId'] in ('ensure_cnki_resources', 'get_cnki_request', 'ensure_arxiv_resources', 'get_arxiv_request'):
                 op['responses']['202']['headers'] = {'Retry-After': {'schema': integer, 'description': 'Suggested poll interval in seconds'}}
     return spec

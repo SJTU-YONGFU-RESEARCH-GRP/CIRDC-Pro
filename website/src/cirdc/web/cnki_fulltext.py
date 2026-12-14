@@ -229,23 +229,59 @@ def _catalog_ids(config):
     return None
 
 
+def _sync_manifests(root, *, require_papers):
+    # glob can silently skip unreadable directories. Finish discovery before
+    # indexing any bundle so a partial scan cannot replace or prune valid rows.
+    papers = root / "papers"
+    try:
+        available = set(os.listdir(papers))
+    except FileNotFoundError:
+        if require_papers:
+            raise
+        return []
+
+    manifests = []
+    for code in ("CDFD", "CMFD", "CDMD", "CNKI"):
+        if code not in available:
+            continue
+        paths = []
+        with os.scandir(papers / code) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                path = Path(entry.path) / "manifest.json"
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    # Only a missing manifest under a visible bundle is conclusive.
+                    path.parent.stat()
+                    continue
+                paths.append(path)
+        manifests.extend(sorted(paths))
+    # An unmounted volume can leave an accessible but empty mount point.
+    if require_papers and not manifests:
+        raise RuntimeError("cnki_fulltext_source_empty")
+    return manifests
+
+
 def sync(config_or_path, *, force=False):
     config = config_or_path if isinstance(config_or_path, dict) else json.loads(Path(config_or_path).read_text(encoding="utf-8"))
     root = Path(config["raw_root"]).expanduser().resolve(strict=True)
     ft_path = fulltext_path(config)
     with _writer(ft_path) as db:
+        existing = db.execute("SELECT 1 FROM documents LIMIT 1").fetchone()
+        manifests = _sync_manifests(root, require_papers=existing is not None)
         catalog_ids = _catalog_ids(config)
         seen, counts = set(), {"indexed": 0, "unchanged": 0}
-        for code in ("CDFD", "CMFD", "CDMD", "CNKI"):
-            for manifest_path in sorted((root / "papers" / code).glob("*/manifest.json")):
-                if not manifest_path.resolve().is_relative_to(root):
-                    raise ValueError("bundle_path_escape")
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                paper_id = catalog_ids.get(manifest["cnki_id"]) if catalog_ids is not None else manifest.get("paper_id")
-                result = _index_manifest(db, manifest_path.parent, manifest, paper_id, force)
-                if result:
-                    seen.add(result["paper_id"])
-                    counts[result["status"]] += 1
+        for manifest_path in manifests:
+            if not manifest_path.resolve().is_relative_to(root):
+                raise ValueError("bundle_path_escape")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            paper_id = catalog_ids.get(manifest["cnki_id"]) if catalog_ids is not None else manifest.get("paper_id")
+            result = _index_manifest(db, manifest_path.parent, manifest, paper_id, force)
+            if result:
+                seen.add(result["paper_id"])
+                counts[result["status"]] += 1
         stale = {r[0] for r in db.execute("SELECT paper_id FROM documents")} - seen
         with db:
             for paper_id in stale:
@@ -329,7 +365,7 @@ def _hit(row, ranges):
             "highlights": ex["highlights"], "ranges": merge(ranges), "excerpt": ex}
 
 
-def paper_passages(config, paper_id, *, q="", terms="expand", offset=0, limit=50):
+def paper_passages(config, paper_id, *, cnki_id=None, q="", terms="expand", offset=0, limit=50):
     groups, plan = _plan(q, terms)
     result = {"paper_id": str(paper_id), "number": str(paper_id), "state": "disabled", "version": None,
               "items": [], "total": 0, "next_offset": None, "query": plan}
@@ -337,8 +373,8 @@ def paper_passages(config, paper_id, *, q="", terms="expand", offset=0, limit=50
     if not path or not path.is_file():
         return result
     with _snapshot_uri(path) as uri, _reader(uri) as db:
-        doc = db.execute("SELECT render_version FROM documents WHERE paper_id=?", (paper_id,)).fetchone()
-        if not doc:
+        doc = db.execute("SELECT render_version,cnki_id FROM documents WHERE paper_id=?", (paper_id,)).fetchone()
+        if not doc or (cnki_id is not None and doc["cnki_id"] != cnki_id):
             return {**result, "state": "not_indexed"}
         result.update(state="indexed", version=doc[0])
         if groups:
@@ -361,13 +397,19 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
     coverage = status(catalog.config)
     result = {"scope": "fulltext", "query": plan, "items": [], "total": None if totals == "defer" else 0,
               "total_exact": True, "partial": False, "next_cursor": None, "fulltext": coverage}
+    proj_mode = None
+    if filters.get("has_fulltext"):
+        proj_mode, projection = catalog._search_projection(filters["has_fulltext"])
+        result.update(projection)
     if not groups or not coverage["enabled"]:
         return result
 
-    with _snapshot_uri(fulltext_path(catalog.config)) as uri, closing(catalog.index_connection()) as db:
+    with _snapshot_uri(fulltext_path(catalog.config)) as uri, \
+            catalog._search_index(proj_mode, required=True) as (db, proj_mode):
         indexed = catalog._taxonomy_filter_state(db, filters)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(documents)")}
-        where, values = catalog._search_filters(columns, **filters, indexed=indexed)
+        where, values = catalog._search_filters(columns, **filters, indexed=indexed,
+                                                resource_projection_state=proj_mode)
         metric = _native_column(columns, METRIC_SORTS[sort]) if sort in METRIC_SORTS else "NULL"
         db.execute("ATTACH DATABASE ? AS ft", (uri,))
         # FTS5 rank must be read per hit. SQLite disallows MIN(bm25(...)) in grouped queries.
@@ -408,10 +450,19 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
         page = sorted(papers.values(), key=order)[offset:offset + limit]
         tracks = catalog._indexed_tracks(lambda sql, args: db.execute(sql, args).fetchall(),
                                          [paper["id"] for paper in page]) if indexed else {}
+        detail_sql = "SELECT document FROM main.documents WHERE id=?"
+        if proj_mode in ("ready", "stale"):
+            from .cnki_resource_index import summary_from_projection_row
+            # Report the same availability that selected the hit, even during drift.
+            detail_sql = ("SELECT d.document, r.* FROM main.documents d "
+                          "LEFT JOIN res.resource_availability r ON r.cnki_id=d.cnki_id WHERE d.id=?")
         for position, paper in enumerate(page, offset + 1):
             pid = paper["id"]
-            row = db.execute("SELECT document FROM main.documents WHERE id=?", (pid,)).fetchone()
-            item = catalog._format_detail(pid, _data(row["document"]), tracks.get(pid))
+            row = db.execute(detail_sql, (pid,)).fetchone()
+            summary = None
+            if proj_mode in ("ready", "stale"):
+                summary = summary_from_projection_row(str(pid), dict(row) if row["state"] else None)
+            item = catalog._format_detail(pid, _data(row["document"]), tracks.get(pid), resource_summary=summary)
             item.update(number=str(pid), year=item["degree_year"], match_count=paper["count"], passage_total=paper["count"],
                         passages=[hit for _, hit in paper["hits"]])
             if view == "top":

@@ -36,7 +36,7 @@ import {arxivCitationRecord} from './arxivCitations';
 import {decodeTexAccents} from './texAccents';
 import {arxivDate} from './arxivDate';
 import {resultSelection} from './resultSelection';
-import {activeEntries,clearIdentifierFallbackFilters,configuredSources,cnkiKeys,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,paperKey,parseIdentifierFallback,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,unavailableSources,type IdentifierFallback,type Source,type SourceNote,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
+import {activeEntries,clearIdentifierFallbackFilters,configuredSources,cnkiKeys,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,mergeSourceState,paperKey,parseIdentifierFallback,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,type IdentifierFallback,type MergedSourceState,type Source,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
 import type {FulltextStatus,Index,Paper,Passage,QueryInfo,Venue} from './types';
 import './arxiv.css';
 const BatchDownloadDialog=React.lazy(()=>import('./BatchDownloadDialog'));
@@ -118,7 +118,9 @@ function UnifiedSearchPage(){
  const initial=useMemo(()=>{const f=filtersFromSearch(location.search,storedPageSize());f.limit=normalizePageSize(f.limit);f.venue_tags=selectedVenueFamilies(f.venue_tags).map(x=>x.key).join(',');return f;},[]);
  const [filters,setFilters]=useState<UnifiedFilters>(initial),[applied,setApplied]=useState<UnifiedFilters>(initial),[venueText,setVenueText]=useState(initial.venue),[venues,setVenues]=useState<Venue[]>([]),[index,setIndex]=useState<Index>(),[arxivIndexed,setArxivIndexed]=useState<number|null>(null);
  const [cnkiOverview,setCnkiOverview]=useState<(CnkiOverviewCount&CnkiFilterOverview)|null>(null);
- const [cursor,setCursor]=useState<string|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[total,setTotal]=useState<number|null>(null),[rowInfo,setRowInfo]=useState<SourceInfo>(),[countInfo,setCountInfo]=useState<SourceInfo>(),[notes,setNotes]=useState<SourceNote[]>([]);
+ const [cursor,setCursor]=useState<string|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[total,setTotal]=useState<number|null>(null),[sourceState,setSourceState]=useState<MergedSourceState>(),[countInfo,setCountInfo]=useState<SourceInfo>();
+ const sourceStateRef=useRef<MergedSourceState|undefined>(undefined);
+ const rowInfo=sourceState?.sources,notes=sourceState?.notes??[];
  const [detail,setDetail]=useState<string|null>(window.location.pathname.match(/^\/papers\/(\d+)/)?.[1]||null);
  const sources=selectedSources(applied.sources),draftSources=selectedSources(filters.sources),ieee=draftSources.includes('ieee'),arxiv=draftSources.includes('arxiv'),cnki=draftSources.includes('cnki'),both=draftSources.length>1;
  useEffect(()=>{if(draftSources.length===1&&cnki)setFiltersOpen(true);},[filters.sources]);
@@ -148,7 +150,7 @@ function UnifiedSearchPage(){
  async function load(f:UnifiedFilters,more?:string){
   const request=++latestRequest.current;cancelCount();setCountFailed(false);setBusy(true);setError('');
   if(!more){
-   setCursor(null);setTotal(null);setCountInfo(undefined);setRowInfo(undefined);setNotes([]);
+   setCursor(null);setTotal(null);setCountInfo(undefined);sourceStateRef.current=undefined;setSourceState(undefined);
    setInsight({exact:true});setIdentifierFallback(undefined);dispatchResults({type:'reset'});
   }
   if(invalidYearRange(f)){setBusy(false);setCountFailed(true);setError(t('起始年份不能晚于结束年份。'));return;}
@@ -159,15 +161,20 @@ function UnifiedSearchPage(){
    const r=await api('/api/search/unified?'+params);
    if(request!==latestRequest.current)return;
    const fallback=parseIdentifierFallback(r.identifier_fallback);
+   const prevSourceState=more?sourceStateRef.current:undefined;
+   const nextSourceState=mergeSourceState(prevSourceState,{sources:r.sources,notes:r.source_notes,partial:r.partial},Boolean(more));
    dispatchResults({type:more?'append':'replace',rows:r.items.map(toRow)});
-   setCursor(r.next_cursor);setRowInfo(r.sources||{});setNotes(r.source_notes||[]);
+   setCursor(r.next_cursor);sourceStateRef.current=nextSourceState;setSourceState(nextSourceState);
    if(!more){
-    setIdentifierFallback(fallback);setInsight({query:r.query,fulltext:r.fulltext,exact:true});
+    setIdentifierFallback(fallback);setInsight({query:r.query,fulltext:r.fulltext,exact:r.total_exact!==false&&!nextSourceState.partialSources.length});
     if(fallback&&typeof r.total==='number'&&r.total_exact===true){
      setTotal(r.total);setCountInfo(r.sources);
     }else{
      queueCount(f,request);
     }
+   }else{
+    if(nextSourceState.partialSources.length)setInsight(old=>({...old,exact:false}));
+    if(prevSourceState?.unavailable.length&&!nextSourceState.unavailable.length)queueCount(f,request);
    }
   }catch(e){
    if(request===latestRequest.current){setError((e as Error).message);setCountFailed(true);}
@@ -194,11 +201,14 @@ function UnifiedSearchPage(){
   history.replaceState({},'',searchHref(f));
   try{const s=JSON.parse(sessionStorage.getItem(restoreKey)||'null');if(s?.key!==searchHref(f))return false;
    const fallback=parseIdentifierFallback(s.identifierFallback);
-   dispatchResults({type:'replace',rows:s.rows});setCursor(s.cursor);setTotal(s.total);setRowInfo(s.rowInfo);setCountInfo(s.countInfo);setNotes(s.notes||[]);setInsight(s.insight||{exact:true});
+   const restoredState=s.sourceState
+    ?mergeSourceState(undefined,{sources:s.sourceState.sources??s.rowInfo,notes:s.sourceState.notes??s.notes,partial:s.sourceState.partial,recovered:s.sourceState.recovered,partialSources:s.sourceState.partialSources},false)
+    :(s.rowInfo||s.notes?mergeSourceState(undefined,{sources:s.rowInfo,notes:s.notes},false):undefined);
+   dispatchResults({type:'replace',rows:s.rows});setCursor(s.cursor);setTotal(s.total);sourceStateRef.current=restoredState;setSourceState(restoredState);setCountInfo(s.countInfo);setInsight(s.insight||{exact:true});
    setIdentifierFallback(fallback);
    requestAnimationFrame(()=>window.scrollTo(0,s.scroll));return true;}catch{return false;}
  }
- function remember(){try{sessionStorage.setItem(restoreKey,JSON.stringify({key:searchHref(applied),rows,cursor,total,rowInfo,countInfo,notes,insight,identifierFallback,scroll:scrollY}));}catch{/* The query URL remains available. */}}
+ function remember(){try{sessionStorage.setItem(restoreKey,JSON.stringify({key:searchHref(applied),rows,cursor,total,rowInfo,countInfo,notes,sourceState,insight,identifierFallback,scroll:scrollY}));}catch{/* The query URL remains available. */}}
  useEffect(()=>{
   void overview();
   if(!detail&&!restore(initial)){history.replaceState({},'',searchHref(initial));void load(initial);}
@@ -313,12 +323,12 @@ function UnifiedSearchPage(){
  const chronological=both?t('时间从新到旧'):arxiv?t('最新投稿'):t('年份从新到旧');
  const placeholder=filters.field==='authors'?(!ieee?t('输入作者姓名'):t('输入作者姓名或 IEEE 作者 ID')):filters.field==='body'?t('输入正文中的词、短语或一句原文'):cnki&&!both?t('搜索标题、作者、导师、高校、关键词或知网编号'):both?t('搜索标题、作者、摘要，或输入编号 / DOI / arXiv 编号'):arxiv?t('搜索标题、作者、摘要，或输入 arXiv 编号'):t('搜索论文、作者、关键词，或输入编号 / DOI');
  const title=t(configuredSources().includes('cnki')?'IEEE、arXiv 与知网硕博论文检索':'IEEE 与 arXiv 论文检索');
- const unavailable=unavailableSources(rowInfo),partial=unavailable.length>0;
+ const unavailable=sourceState?.unavailable??[],recovered=sourceState?.recovered??[],partialSrcs=sourceState?.partialSources??[],hasUnavailable=unavailable.length>0;
  const onlySource=fieldOnlySource(applied.field,sources);
  const unconfigured=notes.some(note=>note.code==='source_unconfigured'&&note.source==='arxiv');
  const counted=sources.filter(source=>countInfo?.[source]?.status==='ok'&&typeof countInfo[source]?.total==='number');
- const breakdown=sources.length>1&&(counted.length>1||partial)?counted.map(source=>t(sourceLabel[source])+' '+fmt(countInfo![source]!.total!)):[];
- const totalText=countFailed?t('总数暂不可用'):partial&&!identifierFallback?(counted.length?'':total===null&&!countInfo?t('正在统计总数…'):''):total===null?t('正在统计总数…'):topView?t('前 {k} 篇 · 共 {n} 篇匹配',{k:fmt(rows.length),n:fmt(total)}):insight.exact?t('共 {n} 条',{n:fmt(total)}):t('至少 {n} 条',{n:fmt(total)});
+ const breakdown=sources.length>1&&(counted.length>1||hasUnavailable)?counted.map(source=>t(sourceLabel[source])+' '+fmt(countInfo![source]!.total!)):[];
+ const totalText=countFailed?t('总数暂不可用'):hasUnavailable&&!identifierFallback?(counted.length?'':total===null&&!countInfo?t('正在统计总数…'):''):total===null?(countInfo?'':t('正在统计总数…')):topView?t('前 {k} 篇 · 共 {n} 篇匹配',{k:fmt(rows.length),n:fmt(total)}):insight.exact&&!partialSrcs.length?t('共 {n} 条',{n:fmt(total)}):t('至少 {n} 条',{n:fmt(total)});
  const known=new Set(arxivCategories.map(category=>category.code)),categoryChoices=[...arxivCategories.map(category=>({code:category.code,name:category.name})),...[...new Set(rows.flatMap(row=>row.source==='arxiv'?row.paper.categories||[]:[]))].filter(code=>!known.has(code)).sort().map(code=>({code,name:''}))];
  const selectedRows=rows.filter(row=>selectedKeys.has(row.number));
  const linkParams=new URLSearchParams(activeEntries(applied));
@@ -361,8 +371,10 @@ function UnifiedSearchPage(){
     {activeCount>0&&<div className="active-filters" role="group" aria-label={t('当前条件')}><span className="active-filters-label">{t('当前条件')}</span>{chips.map(chip=><button type="button" key={chip.key} className="filter-chip" aria-label={t('移除条件：{name}',{name:(appliedBoth&&chip.source?sourceLabel[chip.source]+' ':'')+chip.label})} onClick={()=>removeFilter(chip.remove)}>{appliedBoth&&chip.source&&<SourceBadge source={chip.source}/>}<span>{chip.label}</span><Icon name="close"/></button>)}<button type="button" className="text-button" onClick={clearAll}>{t('清除全部条件')}</button></div>}
     {applied.q.trim()&&<SearchInsights query={insight.query} fulltext={insight.fulltext} field={applied.field} identifierFallback={identifierFallback} onTerm={term=>applySearch({...filters,q:term})}/>}
     <div className="result-toolbar"><h2 id="results-title" ref={resultsTitle} tabIndex={-1}>{topView?t('最相关论文'):applied.q?t('检索结果'):t('浏览论文')}</h2><span className="result-count" role="status">{totalText&&<span className="result-total">{totalText}{countFailed&&rowInfo&&<button type="button" className="text-button" onClick={()=>void readCount(applied,latestRequest.current)}>{t('重试统计')}</button>}</span>}{breakdown.length>0&&<span className="result-sources">{breakdown.join(' · ')}</span>}<span className="result-loaded">{t('已载入 {n} 条',{n:fmt(rows.length)})}</span></span>{!topView&&<PageSizeControl value={applied.limit} onChange={limit=>applySearch({...applied,limit},applied.venue)}/>}</div>
-    {partial&&<div className="source-alert" role="alert"><Icon name="info"/><span>{t('{source} 暂时无法检索，当前结果不含该来源。',{source:unavailable.map(source=>t(sourceLabel[source])).join(' / ')})}</span><button type="button" className="text-button" disabled={busy} onClick={()=>void load(applied)}>{t('重试')}</button></div>}
-    {onlySource&&!partial&&!identifierFallback&&<p className="source-note" role="status">{t('当前字段仅匹配 {source} 论文',{source:sourceLabel[onlySource]})}</p>}
+    {hasUnavailable&&<div className="source-alert" role="alert"><Icon name="info"/><span>{t('{source} 暂时无法检索，当前结果不含该来源。',{source:unavailable.map(source=>t(sourceLabel[source])).join(' / ')})}</span><button type="button" className="text-button" disabled={busy} onClick={()=>void load(applied)}>{t('重新检索')}</button></div>}
+    {recovered.length>0&&<div className="source-alert" role="status"><Icon name="info"/><span>{t('{source} 在翻页过程中已恢复，已从后续页补入；如需完整跨页排序请从头刷新。',{source:recovered.map(source=>t(sourceLabel[source])).join(' / ')})}</span><button type="button" className="text-button" disabled={busy} onClick={()=>void load(applied)}>{t('从头刷新以完整排序')}</button></div>}
+    {partialSrcs.length>0&&<p className="source-note" role="status">{t('{source} 索引尚未完全就绪，当前结果为部分覆盖，总数仅供参考。',{source:partialSrcs.map(source=>t(sourceLabel[source])).join(' / ')})}</p>}
+    {onlySource&&!hasUnavailable&&!identifierFallback&&<p className="source-note" role="status">{t('当前字段仅匹配 {source} 论文',{source:sourceLabel[onlySource]})}</p>}
     {unconfigured&&<p className="source-note" role="status">{t('arXiv 检索暂未启用')}</p>}
     <IdentifierFallbackBanner fallback={identifierFallback} fieldLabels={fieldLabels} sourceLabel={source=>t(sourceLabel[source])}
      onClear={identifierFallback&&(identifierFallback.bypassed_filters.length>0||activeCount>0)?clearFallbackFilters:undefined}/>

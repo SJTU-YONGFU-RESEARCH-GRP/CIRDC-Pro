@@ -111,7 +111,7 @@ def test_ensure_is_public_and_unthrottled_and_forwards_catalog_metadata(reader, 
     coordinator.state = 'unsupported_drm'
     assert reader.post(AGENT + '/papers/1/ensure').status_code == 200
     assert reader.get('/api/agent/v1/capabilities').json()['sources']['cnki'] == {
-        'enabled': True, 'api_base': READER, 'ensure': True, 'read_only': False,
+        'enabled': True, 'api_base': AGENT, 'ensure': True, 'read_only': False,
     }
 
 
@@ -243,6 +243,14 @@ def test_mcp_ensure_and_status_dispatch_to_agent_namespace(reader, cnki_catalog,
     import asyncio
 
     from cirdc.web.agent_mcp import ResearchMCP
+
+    assert reader.get('/api/agent/v1/capabilities').json()['sources']['cnki'] == {
+        'enabled': True, 'api_base': AGENT, 'ensure': False, 'read_only': True,
+    }
+    unconfigured = ResearchMCP()
+    unconfigured.app = reader.app
+    assert unconfigured.server()._tool_manager.get_tool('ensure_cnki_resources') is None
+    assert unconfigured.server()._tool_manager.get_tool('get_cnki_request') is None
 
     configure(cnki_catalog, coordinator)
     bridge = ResearchMCP()

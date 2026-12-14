@@ -9,12 +9,36 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from .agent_documents import DocumentError, decode_cursor, page_document
-from .cnki_resources import ResourceError
+from .cnki_resources import BASE_HEADERS, ResourceError, resource_routes
+
+READER_PREFIX = '/api/cnki'
+AGENT_PREFIX = '/api/agent/v1/cnki'
 
 
-def routes(catalog):
+def agent_resource_summary(summary, paper_id):
+    if not isinstance(summary, dict):
+        return summary
+    out = dict(summary)
+    resources = summary.get('resources')
+    if isinstance(resources, dict):
+        out['resources'] = dict(resources)
+        pdf = resources.get('pdf')
+        if isinstance(pdf, dict):
+            pdf_out = dict(pdf)
+            if pdf_out.get('state') == 'ready':
+                base = f'{AGENT_PREFIX}/papers/{paper_id}'
+                pdf_out['download_url'] = base + '/files/pdf?download=1'
+                pdf_out['resource_url'] = base + '/files/pdf'
+            pdf_out.pop('reader_url', None)
+            pdf_out.pop('archive_prepare_url', None)
+            out['resources']['pdf'] = pdf_out
+    return out
+
+
+def routes(catalog, *, prefix=READER_PREFIX):
     if catalog is None:
         return []
+    is_agent = prefix.startswith('/api/agent/v1/')
 
     def read(paper_id, params):
         paper = catalog.resource_paper(paper_id)
@@ -46,8 +70,11 @@ def routes(catalog):
         if document is not None:
 
             def asset(href):
-                pattern = rf'/api/cnki/papers/{paper_id}/assets/[A-Za-z0-9_.-]+\?version={re.escape(version)}'
-                return href if re.fullmatch(pattern, href) else None
+                pattern = rf'/api/cnki/papers/{paper_id}/assets/([A-Za-z0-9_.-]+\?version={re.escape(version)})'
+                matched = re.fullmatch(pattern, href)
+                if not matched:
+                    return None
+                return f'{AGENT_PREFIX}/papers/{paper_id}/assets/{matched[1]}' if is_agent else href
         else:
             pdf_doc = provider.pdf_pages(paper, version)
             if not pdf_doc:
@@ -82,4 +109,37 @@ def routes(catalog):
         except (OSError, RuntimeError, sqlite3.Error, pymysql.MySQLError):
             return JSONResponse({'error': 'cnki_content_unavailable'}, status_code=503)
 
-    return [Route('/api/cnki/papers/{paper_id:int}/content', content)]
+    result = [Route(prefix + '/papers/{paper_id:int}/content', content, methods=['GET', 'HEAD'])]
+    if is_agent and catalog.config.get('resource_backend', 'local') != 'external':
+        from .cnki_acquisition import AGENT_REQUESTS, acquisition_status
+
+        def read_resources(paper_id):
+            paper = catalog.resource_paper(paper_id)
+            if paper is None:
+                raise ResourceError('not_found', 404)
+            value = catalog.resources.summary(paper)
+            return {
+                **agent_resource_summary(value, paper['paper_id']),
+                'acquisition': acquisition_status(catalog.config, paper['paper_id'], value, status_prefix=AGENT_REQUESTS),
+            }
+
+        async def resources_endpoint(request):
+            try:
+                value = await run_in_threadpool(read_resources, request.path_params['paper_id'])
+                return JSONResponse(value, headers=dict(BASE_HEADERS))
+            except ResourceError as error:
+                return JSONResponse({'error': error.code}, status_code=error.status, headers=dict(BASE_HEADERS))
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error, pymysql.MySQLError):
+                return JSONResponse({'error': 'cnki_resource_unavailable'}, status_code=503, headers=dict(BASE_HEADERS))
+
+        file_endpoint = next(
+            route.endpoint for route in resource_routes(catalog, catalog.resources)
+            if route.path == '/api/cnki/papers/{paper_id:int}/files/pdf'
+        )
+        result += [
+            Route(prefix + '/papers/{paper_id:int}/resources', resources_endpoint, methods=['GET', 'HEAD']),
+            Route(prefix + '/papers/{paper_id:int}/assets/{asset_id}', file_endpoint, methods=['GET', 'HEAD']),
+            Route(prefix + '/papers/{paper_id:int}/files/pdf', file_endpoint, methods=['GET', 'HEAD']),
+            Route(prefix + '/papers/{paper_id:int}/pdf', file_endpoint, methods=['GET', 'HEAD']),
+        ]
+    return result

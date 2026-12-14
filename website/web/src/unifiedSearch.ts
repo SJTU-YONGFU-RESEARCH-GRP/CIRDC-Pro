@@ -131,9 +131,148 @@ export function parsePaperKey(key:string):{source?:Source;id:string}{
  return match?{source:match[1] as Source,id:match[2]}:{id:key};
 }
 
-export type SourceStatus={enabled?:boolean;selected?:boolean;status:string;total:number|null;total_exact?:boolean;error?:string};
+export type SourceLifecycleState='ok'|'exhausted'|'unconfigured'|'skipped_field'|'not_selected'|'temporary_error';
+export type SourceStatus={
+ enabled?:boolean;
+ selected?:boolean;
+ status:string;
+ state?:SourceLifecycleState|string;
+ total:number|null;
+ total_exact?:boolean;
+ exhausted?:boolean;
+ partial?:boolean;
+ retryable?:boolean;
+ recovered?:boolean;
+ error?:string;
+};
 export type SourceNote={source:Source;code:string;field?:string};
+export type SourceStateInput={
+ sources?:Partial<Record<Source,SourceStatus>>;
+ notes?:SourceNote[];
+ partial?:boolean;
+ recovered?:Source[];
+ partialSources?:Source[];
+};
+export type MergedSourceState={
+ sources:Partial<Record<Source,SourceStatus>>;
+ notes:SourceNote[];
+ unavailable:Source[];
+ recovered:Source[];
+ partialSources:Source[];
+ partial:boolean;
+};
+function isSourceUnavailable(status:SourceStatus|undefined){
+ return status?.status==='error'||status?.state==='temporary_error';
+}
+function dedupeNotes(notes:SourceNote[]):SourceNote[]{
+ const seen=new Set<string>(),out:SourceNote[]=[];
+ for(const note of notes){
+  const key=`${note.source}:${note.code}:${note.field||''}`;
+  if(seen.has(key))continue;
+  seen.add(key);
+  out.push(note);
+ }
+ return out;
+}
 /** Sources a reader checked that did not answer; a skipped field or unconfigured source is reported separately. */
-export function unavailableSources(sources:Partial<Record<Source,SourceStatus>>|undefined){
- return allSources.filter(source=>sources?.[source]?.status==='error');
+export function unavailableSources(sources:Partial<Record<Source,SourceStatus>>|undefined):Source[]{
+ return allSources.filter(source=>isSourceUnavailable(sources?.[source]));
+}
+export function partialSources(sources:Partial<Record<Source,SourceStatus>>|undefined,notes:SourceNote[]=[]):Source[]{
+ const noted=new Set(notes.filter(note=>note.code==='source_partial').map(note=>note.source));
+ return allSources.filter(source=>Boolean(sources?.[source]?.partial)||noted.has(source));
+}
+export function recoveredSources(sources:Partial<Record<Source,SourceStatus>>|undefined,notes:SourceNote[]=[]):Source[]{
+ const noted=new Set(notes.filter(note=>note.code==='source_recovered_mid_pagination').map(note=>note.source));
+ return allSources.filter(source=>!isSourceUnavailable(sources?.[source])&&(Boolean(sources?.[source]?.recovered)||noted.has(source)));
+}
+/** Merge source lifecycle state across pages, preserving transient failures, mid-pagination recovery, and partial coverage. */
+export function mergeSourceState(
+ prev:MergedSourceState|SourceStateInput|undefined,
+ next:SourceStateInput|undefined,
+ append:boolean,
+):MergedSourceState{
+ const incomingSources=next?.sources||{};
+ const incomingNotes=next?.notes||[];
+ if(!append||!prev){
+  const sources:Partial<Record<Source,SourceStatus>>={};
+  for(const source of allSources){
+   const info=incomingSources[source];
+   if(info)sources[source]={...info};
+  }
+  const unavailable=unavailableSources(sources);
+  const recoveredSet=new Set<Source>([...recoveredSources(sources,incomingNotes),...(next?.recovered||[]).filter(s=>allSources.includes(s))]);
+  for(const source of unavailable)recoveredSet.delete(source);
+  const partialSet=new Set<Source>([...partialSources(sources,incomingNotes),...(next?.partialSources||[]).filter(s=>allSources.includes(s))]);
+  const recovered=allSources.filter(source=>recoveredSet.has(source));
+  const partialList=allSources.filter(source=>partialSet.has(source));
+  const notes=dedupeNotes([
+   ...incomingNotes.filter(note=>!(note.code==='source_recovered_mid_pagination'&&unavailable.includes(note.source))),
+   ...recovered.map(source=>({source,code:'source_recovered_mid_pagination'})),
+   ...partialList.map(source=>({source,code:'source_partial'})),
+  ]);
+  for(const source of recovered){
+   if(sources[source])sources[source]={...sources[source]!,recovered:true};
+  }
+  for(const source of partialList){
+   if(sources[source])sources[source]={...sources[source]!,partial:true};
+  }
+  const partial=Boolean(next?.partial)||unavailable.length>0||partialList.length>0;
+  return {sources,notes,unavailable,recovered,partialSources:partialList,partial};
+ }
+
+ const prevSources=prev.sources||{};
+ const prevNotes=prev.notes||[];
+ const prevRecovered=new Set<Source>([...recoveredSources(prevSources,prevNotes),...(prev.recovered||[])]);
+ const prevPartial=new Set<Source>([...partialSources(prevSources,prevNotes),...(prev.partialSources||[])]);
+ const incomingRecovered=new Set<Source>([...recoveredSources(incomingSources,incomingNotes),...(next?.recovered||[])]);
+ const incomingPartial=new Set<Source>([...partialSources(incomingSources,incomingNotes),...(next?.partialSources||[])]);
+
+ const sources:Partial<Record<Source,SourceStatus>>={};
+ const recoveredSet=new Set<Source>();
+ const partialSet=new Set<Source>();
+
+ for(const source of allSources){
+  const before=prevSources[source];
+  const after=incomingSources[source];
+  if(!before&&!after)continue;
+  const wasUnavailable=isSourceUnavailable(before);
+  const nowUnavailable=isSourceUnavailable(after);
+  const nowOk=after?.status==='ok'&&!nowUnavailable;
+  const isPartial=prevPartial.has(source)||incomingPartial.has(source);
+  if(isPartial)partialSet.add(source);
+
+  if(!after){
+   sources[source]={...before!};
+   if(prevRecovered.has(source)&&!wasUnavailable)recoveredSet.add(source);
+   continue;
+  }
+
+  if(nowUnavailable){
+   const cleaned:SourceStatus={...after};
+   delete cleaned.recovered;
+   sources[source]=cleaned;
+   continue;
+  }
+
+  const isRecovered=nowOk&&(wasUnavailable||prevRecovered.has(source)||incomingRecovered.has(source));
+  if(isRecovered)recoveredSet.add(source);
+  sources[source]={
+   ...after,
+   ...(isRecovered?{recovered:true}:{}),
+   ...(isPartial?{partial:true}:{}),
+  };
+ }
+
+ const unavailable=unavailableSources(sources);
+ const recovered=allSources.filter(source=>recoveredSet.has(source)&&!unavailable.includes(source));
+ const partialList=allSources.filter(source=>partialSet.has(source));
+ const notes=dedupeNotes([
+  ...prevNotes.filter(note=>!(note.code==='source_recovered_mid_pagination'&&unavailable.includes(note.source))),
+  ...incomingNotes.filter(note=>!(note.code==='source_recovered_mid_pagination'&&unavailable.includes(note.source))),
+  ...recovered.map(source=>({source,code:'source_recovered_mid_pagination'})),
+  ...partialList.map(source=>({source,code:'source_partial'})),
+ ]);
+ const partial=Boolean(next?.partial)||unavailable.length>0||partialList.length>0;
+ return {sources,notes,unavailable,recovered,partialSources:partialList,partial};
 }

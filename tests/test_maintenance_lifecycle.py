@@ -111,3 +111,61 @@ def test_windows_forwarding_keeps_its_private_marker_without_repair_dependency(t
     marker = channel.control.with_suffix('.forward.json')
     assert json.loads(marker.read_text()) == {'target': str(channel.control), 'pid': 12345}
     assert marker.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize('workers', [1, 2])
+@pytest.mark.parametrize('remaining', [
+    {'done': 1, 'pending': 1, 'total': 2, 'exports_pending': 0},
+    {'done': 1, 'running': 1, 'total': 2, 'exports_pending': 0},
+    {'done': 1, 'total': 1, 'exports_pending': 1},
+])
+def test_root_engine_work_and_parallel_work_never_mark_unfinished_job_completed(tmp_path, workers, remaining):
+    from contextlib import contextmanager
+    from cirdc.config import Config
+
+    class StubStore:
+        def __init__(self):
+            self.run_row = {
+                'id': 'e' * 32,
+                'status': 'queued',
+                'params': {'stage': 'enrich', 'skip_import': True, 'skip_catalog': True, 'workers': workers},
+                'stats': {'import_seeded': True, 'catalog_seeded': True, 'fetch_seeded': True,
+                          'early_access_seeded': True, 'enrich_seeded': True},
+                'error': '',
+            }
+            self.db = self
+
+        def require_schema(self, force=False): pass
+        def commit(self): pass
+        def rollback(self): pass
+
+        @contextmanager
+        def lock(self, role='worker'):
+            yield
+
+        def run(self, run_id):
+            return {**self.run_row, 'params': dict(self.run_row['params']), 'stats': dict(self.run_row['stats'])}
+
+        def set_run(self, run_id, status=None, stats=None, error=None, pid=None):
+            if status is not None:
+                self.run_row['status'] = status
+            if stats is not None:
+                self.run_row['stats'] = dict(stats)
+            if error is not None:
+                self.run_row['error'] = error
+
+        def execute(self, sql, params=()):
+            return []
+
+        def next_task(self, run_id, kinds=None):
+            return None
+
+        def counts(self, run_id):
+            return dict(remaining)
+
+    store = StubStore()
+    service = Service(Config(tmp_path, tmp_path / 'state'), store=store, provider=object())
+    service.work('e' * 32)
+    assert store.run_row['status'] == 'blocked'
+    assert store.run_row['status'] != 'completed'
+    assert 'unfinished_work' in store.run_row['error']

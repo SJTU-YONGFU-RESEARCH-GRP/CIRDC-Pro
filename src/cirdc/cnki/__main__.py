@@ -282,10 +282,7 @@ def main(argv=None):
                 elif args.command == 'enrich':
                     value = pipeline.enrich_mysql(store, args.source)
                 elif args.command == 'rebuild-index':
-                    with store.transaction():
-                        store.query('UPDATE papers SET index_dirty=1')
-                    job_id = store.create_job('index', {'rebuild': True})
-                    value = index.build(store, job_id)
+                    value = pipeline.rebuild_index_mysql(store)
                 elif args.command == 'export':
                     job_id = store.create_job('export', {'manual': True})
                     value = export.publish(store, job_id)
