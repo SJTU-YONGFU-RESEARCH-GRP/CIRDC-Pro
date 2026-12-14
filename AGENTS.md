@@ -119,7 +119,6 @@ with `sh tools/setup.sh`; instructions are in README.md and README_CN.md.
 - Preserve the current frozen repair batch; its failure records and pending exports
   prevent retirement. Machine-specific locators remain outside Git.
 
-## Multi-agent review and dispatch boundary
+## Parallel workspace boundary
 
-- Keep advisory architecture review separate from isolated implementation worktrees: architects remain read-only on the main checkout and hand off implementation, local merges, and service operations through the domain coordinator.
-- Record intermediate progress on the task ledger rather than sending progress-only wakeups; forbid independent adversarial review on `T1`/`T2` and limit `T3` public-release / high-risk reviews to **1 round** (`Top 5 P0/P1` real-risk defects only, zero R2 ping-pong).
+- Follow flat parallel workspace collaboration rules: tasks run directly in the active checkout or isolated child worktrees without mandatory domain-secretary dispatch; check `git status` before mutating files so concurrent parallel chats do not collide on the same checkout.
