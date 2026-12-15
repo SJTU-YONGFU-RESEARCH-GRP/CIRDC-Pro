@@ -330,3 +330,121 @@ def test_site_directory_accepts_existing_provider_pdf_media_type():
                 {'media_type': 'application/pdf', 'href': '/api/resources/local-library/100'}]
     directory = web_app.SiteDirectory(None, Resources(), None)
     assert directory.pdf_route('ieee', '100', None) == '/api/resources/local-library/100'
+
+
+def test_site_directory_and_personal_batch_verify_and_annotate(reading):
+    from cirdc.web.personal import LATEST, Personal
+
+    cnki_catalog_fixture, _, _, _ = reading
+    # Real cnki.Catalog.papers_by_ids batches lookup in one query and skips missing/invalid ids.
+    batched_cnki = cnki_catalog_fixture.papers_by_ids(['1', '2', '999', '1', 'bad'])
+    assert set(batched_cnki) == {'1', '2'}
+    assert batched_cnki['1']['cnki_id'].startswith('CDFD:')
+    assert cnki_catalog_fixture.papers_by_ids([]) == {}
+
+    # SiteDirectory delegates to papers_by_ids when present, falls back cleanly when absent, and handles None.
+    assert web_app.SiteDirectory(None, None, None, None).arxiv_many(['7']) == {}
+    assert web_app.SiteDirectory(None, None, None, None).cnki_many(['1']) == {}
+
+    class BatchArxiv:
+        def __init__(self):
+            self.calls = []
+
+        def papers_by_ids(self, ids):
+            self.calls.append(list(ids))
+            return {pid: {'paper_id': pid, **ARXIV[pid]} for pid in ids if pid in ARXIV}
+
+        def paper(self, **kw):
+            pytest.fail('SiteDirectory.arxiv_many should use papers_by_ids when available')
+
+    class SingleOnlyCatalog:
+        def __init__(self):
+            self.calls = []
+
+        def paper(self, paper_id=None):
+            self.calls.append(paper_id)
+            return {'paper_id': paper_id, 'cnki_id': f'CDFD:{paper_id}', 'title': f'T{paper_id}'} if paper_id == '1' else None
+
+    batch_arxiv = BatchArxiv()
+    single_cnki = SingleOnlyCatalog()
+    site_dir = web_app.SiteDirectory(None, None, batch_arxiv, single_cnki)
+    assert set(site_dir.arxiv_many(['7', '8', '7', 'invalid'])) == {'7', '8'}
+    assert batch_arxiv.calls == [['7', '8']]
+    assert set(site_dir.cnki_many(['1', '2', '1'])) == {'1'}
+    assert single_cnki.calls == ['1', '2']
+
+    # Personal.verify and Personal.annotate prefer arxiv_many / cnki_many and isolate catalog errors.
+    class BatchDirectory(Directory):
+        def __init__(self, *, fail_arxiv=False, fail_cnki=False):
+            self.arxiv_calls = []
+            self.cnki_calls = []
+            self.fail_arxiv = fail_arxiv
+            self.fail_cnki = fail_cnki
+
+        def ieee(self, numbers):
+            return {n: {'title': IEEE[n], 'year': 2025} for n in numbers if n in IEEE}
+
+        def arxiv(self, paper_id):
+            pytest.fail('Personal should call arxiv_many instead of arxiv when available')
+
+        def cnki(self, paper_id):
+            pytest.fail('Personal should call cnki_many instead of cnki when available')
+
+        def arxiv_many(self, paper_ids):
+            self.arxiv_calls.append(list(paper_ids))
+            if self.fail_arxiv:
+                raise RuntimeError('arxiv_down')
+            return {pid: {'paper_id': pid, **ARXIV[pid]} for pid in paper_ids if pid in ARXIV}
+
+        def cnki_many(self, paper_ids):
+            self.cnki_calls.append(list(paper_ids))
+            if self.fail_cnki:
+                raise RuntimeError('cnki_down')
+            return {pid: {'paper_id': pid, 'cnki_id': f'CDFD:{pid}', 'title': f'Updated {pid}', 'degree_year': 2024}
+                    for pid in paper_ids if pid == '1'}
+
+        def pdf_route(self, source, paper_id, version):
+            return None
+
+    batch_dir = BatchDirectory()
+    personal = Personal(None, batch_dir)
+    verified = personal.verify([
+        ('ieee', '100', 0),
+        ('arxiv', '7', 1),
+        ('arxiv', '7', LATEST),
+        ('cnki', '1', 0),
+    ])
+    assert verified == [
+        ('ieee', '100', 0, '100', 'RF study', 2025),
+        ('arxiv', '7', 1, '2402.08954', 'Two versions', 2024),
+        ('arxiv', '7', 2, '2402.08954', 'Two versions', 2024),
+        ('cnki', '1', 0, 'CDFD:1', 'Updated 1', 2024),
+    ]
+    assert batch_dir.arxiv_calls == [['7']]
+    assert batch_dir.cnki_calls == [['1']]
+
+    rows = [
+        {'source': 'arxiv', 'paper_id': '7', 'version': 1, 'title': 'Old'},
+        {'source': 'arxiv', 'paper_id': '7', 'version': 9, 'title': 'Old'},
+        {'source': 'arxiv', 'paper_id': '99', 'version': 1, 'title': 'Missing'},
+        {'source': 'cnki', 'paper_id': '1', 'version': 0, 'title': 'Old CNKI'},
+        {'source': 'cnki', 'paper_id': '2', 'version': 0, 'title': 'Missing CNKI'},
+    ]
+    personal.annotate(rows)
+    assert batch_dir.arxiv_calls == [['7'], ['7', '99']]
+    assert batch_dir.cnki_calls == [['1'], ['1', '2']]
+    assert rows[0]['status'] == 'ok' and rows[0]['title'] == 'Two versions' and rows[0]['latest_version'] == 2
+    assert rows[1]['status'] == 'version_missing'
+    assert rows[2]['status'] == 'paper_missing'
+    assert rows[3]['status'] == 'ok' and rows[3]['title'] == 'Updated 1'
+    assert rows[4]['status'] == 'paper_missing'
+
+    # Failure in one batch catalog marks only that source unavailable.
+    failing = Personal(None, BatchDirectory(fail_arxiv=True))
+    mixed_rows = [
+        {'source': 'arxiv', 'paper_id': '7', 'version': 1, 'title': 'Old'},
+        {'source': 'cnki', 'paper_id': '1', 'version': 0, 'title': 'Old CNKI'},
+    ]
+    failing.annotate(mixed_rows)
+    assert mixed_rows[0]['status'] == 'unavailable'
+    assert mixed_rows[1]['status'] == 'ok' and mixed_rows[1]['title'] == 'Updated 1'

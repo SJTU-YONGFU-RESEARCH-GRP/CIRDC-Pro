@@ -115,3 +115,46 @@ def test_index_process_commits_are_visible_to_parallel_searches(tmp_path, monkey
             if writer.is_alive():
                 writer.terminate()
             writer.join(5)
+
+
+def test_search_cache_hit_reuses_generation_db_and_falls_back_on_error(tmp_path, monkeypatch):
+    monkeypatch.setenv('CIRDC_WEB_STATE', str(tmp_path))
+    with closing(connect('search.sqlite')) as writer:
+        index.initialize(writer)
+        index.save_meta(writer, phase='ready', checked_at=index.now())
+        index.put_rows(writer, [paper(200)])
+        writer.commit()
+
+        # First search populates the cache (cache miss).
+        first = index.search(QUERY)
+        assert first['total'] == 1 and not first['cache_hit']
+
+        # Cache hit must reuse _GENERATION_DB without calling connect('search.sqlite', read_only=True).
+        connect_calls = []
+        real_connect = index.connect
+
+        def spy_connect(*args, **kwargs):
+            connect_calls.append((args, kwargs))
+            return real_connect(*args, **kwargs)
+
+        monkeypatch.setattr(index, 'connect', spy_connect)
+        hit = index.search(QUERY)
+        assert hit['cache_hit'] and hit['total'] == 1 and hit['index']['phase'] == 'ready'
+        assert connect_calls == []
+
+        # If metadata(_GENERATION_DB) raises, search() falls back cleanly to connect('search.sqlite', read_only=True).
+        real_metadata = index.metadata
+
+        def flaky_metadata(db):
+            if db is index._GENERATION_DB:
+                raise sqlite3.OperationalError('transient read failure')
+            return real_metadata(db)
+
+        monkeypatch.setattr(index, 'metadata', flaky_metadata)
+        recovered = index.search(QUERY)
+        assert recovered['cache_hit'] and recovered['total'] == 1 and recovered['index']['phase'] == 'ready'
+        assert len(connect_calls) == 1
+        assert connect_calls[0] == (('search.sqlite',), {'read_only': True})
+
+        # Reusing _GENERATION_DB must leave no open read transaction blocking WAL truncation.
+        assert tuple(writer.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()) == (0, 0, 0)

@@ -354,3 +354,22 @@ def test_pdf_cleaning_preserves_physical_pages_and_native_overlay():
     assert [(r['ordinal'], r['section'], r['section_id'], r['text']) for r in rows] == [
         (0, '第 5 页', 'page=5', 'One paragraph.'), (1, '第 5 页', 'page=5', 'Second paragraph.'),
     ]
+
+
+def test_search_body_totals_only_skips_hits_and_deduplicates_per_paper(library, monkeypatch):
+    catalog, *_ = library
+    ft.sync(catalog.config)
+    monkeypatch.setattr(ft, "_hit", lambda *args, **kwargs: pytest.fail("totals=only must not build hit snippets"))
+    locate_calls = 0
+    real_locate = ft.locate_passage_ranges
+
+    def spy_locate(text, groups):
+        nonlocal locate_calls
+        locate_calls += 1
+        return real_locate(text, groups)
+
+    monkeypatch.setattr(ft, "locate_passage_ranges", spy_locate)
+    res = catalog.search("带隙基准", field="body", totals="only")
+    assert res["total"] == 2 and res["items"] == [] and res["next_cursor"] is None
+    # Paper 1 has 4 matching passages and paper 2 has 1; totals=only verifies at most 1 matching passage per paper.
+    assert locate_calls == 2

@@ -554,6 +554,30 @@ class Catalog:
             row = self._lookup(query, paper_id=paper_id, cnki_id=cnki_id, filename=filename)
         return self._format_detail(row["id"], _data(row["document"])) if row else None
 
+    def papers_by_ids(self, paper_ids):
+        ids = [int(pid) for pid in dict.fromkeys(str(p) for p in paper_ids) if re.fullmatch(r"[0-9]{1,64}", pid)]
+        if not ids:
+            return {}
+        result = {}
+        with self.reader() as query:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                rows = query(
+                    f"SELECT id,document FROM {self.table} WHERE id IN ({_csv_placeholders(chunk)}) AND deleted=0",
+                    tuple(chunk),
+                )
+                for row in rows:
+                    doc = _data(row["document"])
+                    pid = str(row["id"])
+                    result[pid] = {
+                        "paper_id": pid,
+                        "cnki_id": doc["cnki_id"],
+                        "title": doc.get("title") or "",
+                        "degree_year": doc.get("degree_year"),
+                        "source": "cnki",
+                    }
+        return result
+
     def resource_paper(self, paper_id):
         """Resolve identity without inspecting unrelated reading artifacts."""
         with self.reader() as query:

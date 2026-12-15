@@ -59,8 +59,34 @@ class SiteDirectory:
     def arxiv(self, paper_id):
         return self.catalog.paper(paper_id=paper_id) if self.catalog else None
 
+    def arxiv_many(self, paper_ids):
+        ids = [pid for pid in dict.fromkeys(str(n) for n in paper_ids) if re.fullmatch(r'[0-9]{1,64}', pid)]
+        if not ids or not self.catalog:
+            return {}
+        if callable(getattr(self.catalog, 'papers_by_ids', None)):
+            return self.catalog.papers_by_ids(ids)
+        result = {}
+        for pid in ids:
+            paper = self.catalog.paper(paper_id=pid)
+            if paper:
+                result[pid] = paper
+        return result
+
     def cnki(self, paper_id):
         return self.cnki_catalog.paper(paper_id=paper_id) if self.cnki_catalog else None
+
+    def cnki_many(self, paper_ids):
+        ids = [pid for pid in dict.fromkeys(str(n) for n in paper_ids) if re.fullmatch(r'[0-9]{1,64}', pid)]
+        if not ids or not self.cnki_catalog:
+            return {}
+        if callable(getattr(self.cnki_catalog, 'papers_by_ids', None)):
+            return self.cnki_catalog.papers_by_ids(ids)
+        result = {}
+        for pid in ids:
+            paper = self.cnki_catalog.paper(paper_id=pid)
+            if paper:
+                result[pid] = paper
+        return result
 
     def pdf_route(self, source, paper_id, version):
         if source == 'cnki':

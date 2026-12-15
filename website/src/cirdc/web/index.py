@@ -639,6 +639,7 @@ def _generation():
             if identity is not None:
                 _GENERATION_DB = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True,
                                                  timeout=5, check_same_thread=False)
+                _GENERATION_DB.row_factory = sqlite3.Row
                 _GENERATION_IDENTITY = identity
         if _GENERATION_DB is None:
             return None
@@ -698,8 +699,17 @@ def search(params, *, demoted=None, include_tier=False, demotion_token=''):
         else:
             result = future.result(timeout=6)
     # Never cache health/coverage timestamps, and do not let a caller mutate a shared page.
-    with closing(connect('search.sqlite', read_only=True)) as db:
-        current = metadata(db)
+    current = None
+    if cache_hit:
+        with _GENERATION_LOCK:
+            if _GENERATION_DB is generation[0]:
+                try:
+                    current = metadata(_GENERATION_DB)
+                except Exception:
+                    current = None
+    if current is None:
+        with closing(connect('search.sqlite', read_only=True)) as db:
+            current = metadata(db)
     try:
         stale = time.time() - datetime.fromisoformat(current['checked_at']).timestamp() > 120
     except (KeyError, TypeError, ValueError):

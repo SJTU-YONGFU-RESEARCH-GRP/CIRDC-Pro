@@ -110,6 +110,12 @@ class Personal:
         """Server-side identity check; the stored title and identifier come from the catalogs."""
         numbers = [paper_id for source, paper_id, _ in identities if source == 'ieee']
         found = self.directory.ieee(numbers) if numbers else {}
+        cnki_ids = list(dict.fromkeys(paper_id for source, paper_id, _ in identities if source == 'cnki'))
+        cnki_many = getattr(self.directory, 'cnki_many', None)
+        cnki_found = cnki_many(cnki_ids) if (cnki_ids and callable(cnki_many)) else None
+        arxiv_ids = list(dict.fromkeys(paper_id for source, paper_id, _ in identities if source == 'arxiv'))
+        arxiv_many = getattr(self.directory, 'arxiv_many', None)
+        arxiv_found = arxiv_many(arxiv_ids) if (arxiv_ids and callable(arxiv_many)) else None
         result = []
         for source, paper_id, version in identities:
             if source == 'ieee':
@@ -118,12 +124,12 @@ class Personal:
                     raise LookupError('paper_not_found')
                 result.append((source, paper_id, 0, paper_id, paper.get('title') or '', paper.get('year')))
             elif source == 'cnki':
-                paper = self.directory.cnki(paper_id)
+                paper = cnki_found.get(paper_id) if cnki_found is not None else self.directory.cnki(paper_id)
                 if not paper:
                     raise LookupError('paper_not_found')
                 result.append((source, paper_id, 0, paper['cnki_id'], paper.get('title') or '', paper.get('degree_year')))
             else:
-                paper = self.directory.arxiv(paper_id)
+                paper = arxiv_found.get(paper_id) if arxiv_found is not None else self.directory.arxiv(paper_id)
                 observed = [v['version'] for v in (paper or {}).get('versions') or []]
                 version = max(observed, default=0) if version == LATEST else version
                 if not paper or version not in observed:
@@ -224,6 +230,22 @@ class Personal:
             found = self.directory.ieee(numbers) if numbers else {}
         except Exception:
             found = None
+        cnki_ids = list(dict.fromkeys(r['paper_id'] for r in rows if r['source'] == 'cnki'))
+        cnki_many = getattr(self.directory, 'cnki_many', None)
+        use_cnki_many = callable(cnki_many)
+        if use_cnki_many:
+            try:
+                cnki_found = cnki_many(cnki_ids) if cnki_ids else {}
+            except Exception:
+                cnki_found = None
+        arxiv_ids = list(dict.fromkeys(r['paper_id'] for r in rows if r['source'] == 'arxiv'))
+        arxiv_many = getattr(self.directory, 'arxiv_many', None)
+        use_arxiv_many = callable(arxiv_many)
+        if use_arxiv_many:
+            try:
+                arxiv_found = arxiv_many(arxiv_ids) if arxiv_ids else {}
+            except Exception:
+                arxiv_found = None
         for row in rows:
             if row['source'] == 'ieee':
                 if found is None:
@@ -235,20 +257,32 @@ class Personal:
                     row['status'] = 'paper_missing'
                 continue
             if row['source'] == 'cnki':
-                try:
-                    paper = self.directory.cnki(row['paper_id'])
-                except Exception:
-                    row['status'] = 'unavailable'
-                    continue
+                if use_cnki_many:
+                    if cnki_found is None:
+                        row['status'] = 'unavailable'
+                        continue
+                    paper = cnki_found.get(row['paper_id'])
+                else:
+                    try:
+                        paper = self.directory.cnki(row['paper_id'])
+                    except Exception:
+                        row['status'] = 'unavailable'
+                        continue
                 row['status'] = 'ok' if paper else 'paper_missing'
                 if paper:
                     row['title'] = paper.get('title') or row['title']
                 continue
-            try:
-                paper = self.directory.arxiv(row['paper_id'])
-            except Exception:
-                row['status'] = 'unavailable'
-                continue
+            if use_arxiv_many:
+                if arxiv_found is None:
+                    row['status'] = 'unavailable'
+                    continue
+                paper = arxiv_found.get(row['paper_id'])
+            else:
+                try:
+                    paper = self.directory.arxiv(row['paper_id'])
+                except Exception:
+                    row['status'] = 'unavailable'
+                    continue
             if not paper:
                 row['status'] = 'paper_missing'
             elif row['version'] not in [v['version'] for v in paper.get('versions') or []]:
