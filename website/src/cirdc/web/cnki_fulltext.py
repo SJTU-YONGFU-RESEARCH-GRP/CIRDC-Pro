@@ -448,17 +448,23 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
             return year_order
         limit = top if view == "top" else limit
         page = sorted(papers.values(), key=order)[offset:offset + limit]
-        tracks = catalog._indexed_tracks(lambda sql, args: db.execute(sql, args).fetchall(),
-                                         [paper["id"] for paper in page]) if indexed else {}
-        detail_sql = "SELECT document FROM main.documents WHERE id=?"
-        if proj_mode in ("ready", "stale"):
-            from .cnki_resource_index import summary_from_projection_row
-            # Report the same availability that selected the hit, even during drift.
-            detail_sql = ("SELECT d.document, r.* FROM main.documents d "
-                          "LEFT JOIN res.resource_availability r ON r.cnki_id=d.cnki_id WHERE d.id=?")
+        page_ids = [paper["id"] for paper in page]
+        tracks = catalog._indexed_tracks(lambda sql, args: db.execute(sql, args).fetchall(), page_ids) if indexed else {}
+        detail_by_id = {}
+        if page_ids:
+            placeholders = ",".join("?" for _ in page_ids)
+            if proj_mode in ("ready", "stale"):
+                from .cnki_resource_index import summary_from_projection_row
+                # Report the same availability that selected the hit, even during drift.
+                detail_sql = (f"SELECT d.id AS _paper_id, d.document, r.* FROM main.documents d "
+                              f"LEFT JOIN res.resource_availability r ON r.cnki_id=d.cnki_id WHERE d.id IN ({placeholders})")
+            else:
+                detail_sql = f"SELECT id AS _paper_id, document FROM main.documents WHERE id IN ({placeholders})"
+            for row in db.execute(detail_sql, tuple(page_ids)):
+                detail_by_id[row["_paper_id"]] = row
         for position, paper in enumerate(page, offset + 1):
             pid = paper["id"]
-            row = db.execute(detail_sql, (pid,)).fetchone()
+            row = detail_by_id[pid]
             summary = None
             if proj_mode in ("ready", "stale"):
                 summary = summary_from_projection_row(str(pid), dict(row) if row["state"] else None)

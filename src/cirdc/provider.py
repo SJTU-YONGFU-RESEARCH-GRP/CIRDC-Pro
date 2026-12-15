@@ -107,6 +107,8 @@ class IEEE:
                 self.limiter.record_status('network_error', time.monotonic() - self.last_request)
                 last = UpstreamError('network_error', 'Metadata connection failed')
             except UpstreamError as e:
+                if e.code in ('access_restricted', 'parse_failed'):
+                    raise
                 last = e
             if attempt + 1 < self.config.retries:
                 time.sleep(min(8, 2 ** attempt))
@@ -341,9 +343,23 @@ class IEEE:
         if direction == 'references':
             rows = data.get('references')
         else:
-            count = int(data.get('ieeeCitationCount', 0))
+            raw_count = data.get('ieeeCitationCount', 0)
+            if raw_count is None:
+                count = 0
+            elif isinstance(raw_count, bool) or not str(raw_count).isdigit():
+                raise UpstreamError('parse_failed', 'Relationship response lacks a valid citation count')
+            else:
+                count = int(raw_count)
+            if count == 0:
+                return []
             data = self.request('GET', f'/rest/document/{article_number}/citations?start=1&count={count}&type=ieee')
-            rows = data.get('paperCitations', {}).get('ieee', [])
+            citations = data.get('paperCitations')
+            if citations is None:
+                rows = []
+            elif isinstance(citations, dict):
+                rows = citations.get('ieee', [])
+            else:
+                rows = None
         if not isinstance(rows, list):
             raise UpstreamError('parse_failed', 'Relationship response lacks its record list')
         return rows

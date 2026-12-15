@@ -102,7 +102,7 @@ def test_failed_session_initialization_is_bounded_and_can_be_retried(source):
     with pytest.raises(UpstreamError) as error:
         provider.document('7')
     assert error.value.code == 'access_restricted'
-    assert [r['path'] for r in seen] == ['/search/searchresult.jsp'] * 3
+    assert [r['path'] for r in seen] == ['/search/searchresult.jsp']
     control['entry_status'] = 200
     assert provider.document('7')[0]['articleNumber'] == '7'
     assert [r['path'] for r in seen][-2:] == ['/search/searchresult.jsp', '/document/7']
@@ -114,7 +114,7 @@ def test_remaining_document_challenge_stays_blocked_after_initialization(source)
     with pytest.raises(UpstreamError, match='AWS WAF challenge') as error:
         provider.document('7')
     assert error.value.code == 'access_restricted'
-    assert [r['path'] for r in seen] == ['/search/searchresult.jsp'] + ['/document/7'] * 3
+    assert [r['path'] for r in seen] == ['/search/searchresult.jsp', '/document/7']
 
 
 def test_invalid_document_id_does_not_initialize_a_session(source):

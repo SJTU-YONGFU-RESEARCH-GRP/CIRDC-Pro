@@ -15,20 +15,24 @@ export function useFavoriteRevision(){return useSyncExternalStore(subscribe,()=>
 export function favoriteState(target:FavoriteTarget){return known.get(favoriteKey(target));}
 export function forgetFavorites(){known.clear();changed();}
 
-/** Load the saved state of the given papers for the signed-in reader (one request, at most 200 keys). */
+/** Load the saved state of unseen papers for the signed-in reader in chunks of at most 200 keys. */
 export function useFavoriteStates(targets:FavoriteTarget[],signedIn:boolean){
- const keys=[...new Set(targets.map(favoriteKey))].join(',');
+ const missing=[...new Set(targets.map(favoriteKey))].filter(key=>!known.has(key));
+ const missingKey=missing.join(',');
  useEffect(()=>{
-  if(!signedIn||!keys)return;let active=true;
-  void api('/api/me/favorites/state?keys='+encodeURIComponent(keys)).then(value=>{
+  if(!signedIn||!missingKey)return;let active=true;
+  const all=missingKey.split(',');
+  const chunks:string[][]=[];
+  for(let i=0;i<all.length;i+=200)chunks.push(all.slice(i,i+200));
+  void Promise.all(chunks.map(chunk=>api('/api/me/favorites/state?keys='+encodeURIComponent(chunk.join(','))))).then(values=>{
    if(!active)return;
-   for(const [key,entry] of Object.entries(value.items as Record<string,number|null|{versions:Record<string,number>}>))
-    known.set(key,entry&&typeof entry==='object'?{id:Object.values(entry.versions)[0]??null,versions:entry.versions}:{id:entry});
+   for(const value of values)
+    for(const [key,entry] of Object.entries(value.items as Record<string,number|null|{versions:Record<string,number>}>))
+     known.set(key,entry&&typeof entry==='object'?{id:Object.values(entry.versions)[0]??null,versions:entry.versions}:{id:entry});
    changed();
   }).catch(()=>{/* The buttons stay usable; saving reports its own errors. */});
   return()=>{active=false;};
- },[keys,signedIn]);
- return useFavoriteRevision();
+ },[missingKey,signedIn]);
 }
 
 export function isFavorite(state:FavoriteState|undefined){return !!state&&(state.id!==null||!!state.versions&&Object.keys(state.versions).length>0);}

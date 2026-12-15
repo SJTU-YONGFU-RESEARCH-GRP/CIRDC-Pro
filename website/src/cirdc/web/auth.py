@@ -67,6 +67,14 @@ class Accounts:
         finally:
             db.close()
 
+    @contextmanager
+    def ro_db(self):
+        db = connect('accounts.sqlite', read_only=True)
+        try:
+            yield db
+        finally:
+            db.close()
+
     @staticmethod
     def valid_username(username):
         return isinstance(username, str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', username)
@@ -155,7 +163,7 @@ class Accounts:
     def session(self, token, interface):
         if not token:
             return None
-        with self.db() as db:
+        with self.ro_db() as db:
             row = db.execute('SELECT u.username,u.role,u.must_change,s.csrf FROM sessions s '
                              'JOIN users u ON u.username=s.username WHERE token_hash=? '
                              'AND s.interface=? AND s.expires>? AND u.active=1',
@@ -233,9 +241,9 @@ class Accounts:
             self.audit(actor, 'account_enable' if active else 'account_disable', username, '', db)
 
     def list(self):
-        with self.db() as db:
+        with self.ro_db() as db:
             return [dict(r) for r in db.execute('SELECT username,role,active,must_change,created,origin FROM users ORDER BY username')]
 
     def events(self):
-        with self.db() as db:
+        with self.ro_db() as db:
             return [dict(r) for r in db.execute('SELECT * FROM audit ORDER BY id DESC LIMIT 100')]

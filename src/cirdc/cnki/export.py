@@ -20,7 +20,7 @@ def publish(store, job_id):
     digest = hashlib.sha256()
     with temporary.open('wb') as out:
         while True:
-            rows = store.query('SELECT * FROM papers WHERE id>%s ORDER BY id LIMIT %s',
+            rows = store.query('SELECT id,document,deleted FROM papers WHERE id>%s ORDER BY id LIMIT %s',
                                (last_id, int(store.config.get('batch_size', 250))))
             if not rows:
                 break

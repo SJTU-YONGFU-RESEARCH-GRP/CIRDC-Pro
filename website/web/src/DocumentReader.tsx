@@ -126,7 +126,23 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
   const container=element.current;if(!container||!body)return;
   const formulas=Array.from(container.querySelectorAll<HTMLElement>('.doc-math')).filter(node=>!node.querySelector('.katex-display'));
   let frame=0,disposed=false;
-  const update=()=>{frame=0;for(const node of formulas){const cell=node.closest<HTMLElement>('.document-algorithm-content'),style=cell?getComputedStyle(cell):null,width=cell?cell.clientWidth-parseFloat(style!.paddingLeft)-parseFloat(style!.paddingRight):container.clientWidth;const math=node.querySelector<HTMLElement>('.katex');node.classList.toggle('math-overflow',!!math&&width>0&&math.getBoundingClientRect().width>width);}};
+  const update=()=>{
+   frame=0;
+   const containerWidth=container.clientWidth,cellWidths=new Map<HTMLElement,number>();
+   const pending:[HTMLElement,boolean][]=[];
+   for(const node of formulas){
+    const cell=node.closest<HTMLElement>('.document-algorithm-content');
+    let width=containerWidth;
+    if(cell){
+     const cached=cellWidths.get(cell);
+     if(cached!==undefined)width=cached;
+     else{const style=getComputedStyle(cell);width=cell.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight);cellWidths.set(cell,width);}
+    }
+    const math=node.querySelector<HTMLElement>('.katex');
+    pending.push([node,!!math&&width>0&&math.getBoundingClientRect().width>width]);
+   }
+   for(const [node,overflow] of pending)node.classList.toggle('math-overflow',overflow);
+  };
   const schedule=()=>{if(!frame)frame=requestAnimationFrame(update);};
   const resize=typeof ResizeObserver==='undefined'?undefined:new ResizeObserver(schedule);
   resize?.observe(container);

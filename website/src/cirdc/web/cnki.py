@@ -1,10 +1,12 @@
 """Read-only website adapter for the independently maintained CNKI theses catalog."""
 import base64
+import copy
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 from contextlib import closing, contextmanager, nullcontext
@@ -345,6 +347,8 @@ class Catalog:
         )
         if not self.local_preview and self.config["mysql"].get("database") in ("cirdc", "cirdc_arxiv"):
             raise ValueError("cnki_database_required")
+        self._overview_lock = threading.Lock()
+        self._overview_cache = None
 
     @contextmanager
     def connection(self):
@@ -558,8 +562,42 @@ class Catalog:
             return None
         return {"paper_id": str(row["id"]), "cnki_id": _data(row["document"])["cnki_id"]}
 
+    def _overview_cache_key(self, proj_mode, proj_public):
+        if proj_mode == "external":
+            return None
+        index_path = self.config.get("index_path")
+        if not index_path:
+            return None
+        resolved = Path(index_path).resolve()
+        try:
+            st = resolved.stat()
+        except OSError:
+            return None
+        wal = Path(str(resolved) + "-wal")
+        try:
+            wst = wal.stat()
+            wal_sig = (wst.st_ino, wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            wal_sig = None
+        return (
+            (st.st_ino, st.st_mtime_ns, st.st_size),
+            wal_sig,
+            proj_mode,
+            proj_public.get("state"),
+            proj_public.get("ready_bundles"),
+            proj_public.get("total_bundles"),
+            proj_public.get("corrupt_bundles"),
+            proj_public.get("synced_at"),
+            proj_public.get("updated_at"),
+        )
+
     def overview(self):
         proj_mode, proj_public = self._projection_context()
+        cache_key = self._overview_cache_key(proj_mode, proj_public)
+        if cache_key is not None:
+            with self._overview_lock:
+                if self._overview_cache is not None and self._overview_cache[0] == cache_key:
+                    return copy.deepcopy(self._overview_cache[1])
         ready = None
         if proj_mode == "external":
             ready = self.resources.ready_ids()
@@ -650,16 +688,20 @@ class Catalog:
                 tier_institutions[tier].append(institution)
         total_papers = int(counts["total"] or 0)
         fulltext_count = int(fulltext) if fulltext is not None else None
-        return {"scope": "metadata", "indexed": total_papers, "papers_total": total_papers,
-                "doctoral": int(counts["doctoral"] or 0), "master": int(counts["master"] or 0),
-                "fulltext_ready": fulltext_count, "fulltext_ready_total": fulltext_count,
-                "resource_projection": proj_public,
-                "year_range": {"min": counts["min_year"] or 1999,
-                               "max": counts["max_year"] or datetime.now(timezone.utc).year},
-                "institutions": institutions, "majors": majors,
-                "flag_counts": {key: counts[f"flag_{key}"] for key in flags},
-                "fund_counts": {key: counts[f"fund_{key}"] for key in funds}, "special_topics": topics,
-                "tier_counts": tier_counts, "track_counts": track_counts, "tier_institutions": tier_institutions}
+        result = {"scope": "metadata", "indexed": total_papers, "papers_total": total_papers,
+                  "doctoral": int(counts["doctoral"] or 0), "master": int(counts["master"] or 0),
+                  "fulltext_ready": fulltext_count, "fulltext_ready_total": fulltext_count,
+                  "resource_projection": proj_public,
+                  "year_range": {"min": counts["min_year"] or 1999,
+                                 "max": counts["max_year"] or datetime.now(timezone.utc).year},
+                  "institutions": institutions, "majors": majors,
+                  "flag_counts": {key: counts[f"flag_{key}"] for key in flags},
+                  "fund_counts": {key: counts[f"fund_{key}"] for key in funds}, "special_topics": topics,
+                  "tier_counts": tier_counts, "track_counts": track_counts, "tier_institutions": tier_institutions}
+        if cache_key is not None and proj_public.get("state") != "unavailable":
+            with self._overview_lock:
+                self._overview_cache = (cache_key, copy.deepcopy(result))
+        return result
 
     def advisors(self, *, institution="", q="", degree="", limit=30):
         if len(institution) > 120 or len(q) > 120 or degree not in ("", "master", "doctoral") or not 1 <= limit <= 100:
@@ -682,18 +724,42 @@ class Catalog:
                            "MIN(a.degree_year) AS year_from,MAX(a.degree_year) AS year_to" + clause +
                            " GROUP BY a.institution,a.advisor_name ORDER BY total DESC,a.institution,a.advisor_name LIMIT ?",
                            (*values, limit))
-            for group in groups:
-                rows = query("SELECT a.major,p.document" + clause + " AND a.institution=? AND a.advisor_name=?",
-                             (*values, group["institution"], group["advisor"]))
+            if groups:
                 from collections import Counter
-                majors, keywords = Counter(), Counter()
-                for row in rows:
+                pair_set = {(g["institution"], g["advisor"]) for g in groups}
+                insts = list(dict.fromkeys(g["institution"] for g in groups))
+                advs = list(dict.fromkeys(g["advisor"] for g in groups))
+                detail_rows = query(
+                    "SELECT a.institution,a.advisor_name AS advisor,a.major,json_extract(p.document,'$.keywords') AS keywords_json"
+                    + clause +
+                    f" AND a.institution IN ({_csv_placeholders(insts)}) AND a.advisor_name IN ({_csv_placeholders(advs)})",
+                    (*values, *insts, *advs),
+                )
+                majors_by_pair = {}
+                keywords_by_pair = {}
+                for row in detail_rows:
+                    pair = (row["institution"], row["advisor"])
+                    if pair not in pair_set:
+                        continue
                     if row["major"]:
-                        majors[row["major"]] += 1
-                    keywords.update(set(_data(row["document"]).get("keywords") or []))
-                group.update(top_majors=[{"name": name, "count": count} for name, count in sorted(majors.items(), key=lambda v: (-v[1], v[0]))[:5]],
-                             top_keywords=[{"name": name, "count": count} for name, count in sorted(keywords.items(), key=lambda v: (-v[1], v[0]))[:10]])
-                group["doctoral"], group["master"] = int(group["doctoral"] or 0), int(group["master"] or 0)
+                        majors_by_pair.setdefault(pair, Counter())[row["major"]] += 1
+                    raw_kw = row["keywords_json"]
+                    if raw_kw:
+                        try:
+                            kw_list = json.loads(raw_kw) if isinstance(raw_kw, str) else raw_kw
+                        except ValueError:
+                            kw_list = None
+                        if isinstance(kw_list, list):
+                            keywords_by_pair.setdefault(pair, Counter()).update(set(kw_list))
+                for group in groups:
+                    pair = (group["institution"], group["advisor"])
+                    majors = majors_by_pair.get(pair, Counter())
+                    keywords = keywords_by_pair.get(pair, Counter())
+                    group.update(
+                        top_majors=[{"name": name, "count": count} for name, count in sorted(majors.items(), key=lambda v: (-v[1], v[0]))[:5]],
+                        top_keywords=[{"name": name, "count": count} for name, count in sorted(keywords.items(), key=lambda v: (-v[1], v[0]))[:10]],
+                    )
+                    group["doctoral"], group["master"] = int(group["doctoral"] or 0), int(group["master"] or 0)
         return {"items": groups}
 
     def references(self, paper_id, *, offset=0, limit=50, version=None, order=None):

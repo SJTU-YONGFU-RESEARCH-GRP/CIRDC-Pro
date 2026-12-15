@@ -1,6 +1,7 @@
 """Bounded caching for the shared publication catalog and public text assets."""
 import gzip
 import hashlib
+import re
 import threading
 import time
 
@@ -53,6 +54,36 @@ class CatalogCache:
         return Response(body, media_type='application/json', headers=headers)
 
 
+COMPRESSIBLE_API_PATHS = frozenset({
+    '/api/papers',
+    '/api/search/unified',
+    '/api/overview',
+    '/api/authors',
+    '/api/arxiv/papers',
+    '/api/arxiv/overview',
+    '/api/cnki/papers',
+    '/api/cnki/overview',
+    '/api/cnki/advisors',
+    '/api/fulltext/status',
+    '/api/agent/v1/papers',
+    '/api/agent/v1/search/unified',
+    '/api/agent/v1/arxiv/papers',
+    '/api/agent/v1/cnki/papers',
+    '/api/agent/v1/authors',
+    '/api/agent/v1/venues',
+})
+COMPRESSIBLE_API_PATTERN = re.compile(
+    r'^(?:/api/papers/[0-9]+(?:/passages)?|/api/authors/[^/]+/[^/]+'
+    r'|/api/arxiv/papers/[0-9]+|/api/cnki/papers/[0-9]+(?:/passages|/document|/references)?)$'
+)
+
+
+def _compressible_path(path):
+    return (path in COMPRESSIBLE_API_PATHS
+            or (path.startswith('/assets/') and path.endswith(('.js', '.css', '.svg', '.json')))
+            or bool(COMPRESSIBLE_API_PATTERN.match(path)))
+
+
 class PublicTextCompression:
     """Leave resources, PDF/Range, authentication and administrator APIs alone."""
     def __init__(self, app):
@@ -61,9 +92,7 @@ class PublicTextCompression:
 
     async def __call__(self, scope, receive, send):
         path = scope.get('path', '')
-        eligible = (scope['type'] == 'http' and scope.get('method') == 'GET'
-                    and (path == '/api/papers' or
-                         (path.startswith('/assets/') and path.endswith(('.js', '.css', '.svg', '.json')))))
+        eligible = scope['type'] == 'http' and scope.get('method') == 'GET' and _compressible_path(path)
         headers = Headers(scope=scope) if eligible else None
         if not eligible or 'range' in headers:
             await self.app(scope, receive, send)

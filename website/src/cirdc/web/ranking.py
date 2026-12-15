@@ -2,7 +2,7 @@
 import time
 from contextlib import closing
 from .index import demotion_filter, filter_clauses, ieee_doi_number_match, interpret, metadata, public_query, validate_year_range
-from .query import excerpt, fts_expression, locate, phrase_expression, tokens
+from .query import excerpt, fts_expression, locate, phrase_expression, spans, tokens
 from .settings import connect
 from .venues import parse_venue_any
 
@@ -16,13 +16,15 @@ COLUMNS = ('d.id,d.number,d.doi,d.title,d.authors,d.keywords,d.abstract,d.public
 def explain(row, groups, query_words):
     """Which query groups matched which stored fields, using the same tokenization as FTS5."""
     reasons, matched = [], {}
+    typed_groups = [(group, ' '.join(tokens(group['text']))) for group in groups]
     for field in FIELDS:
+        text = row[field]
+        field_words = spans(text) if text else []
         terms = []
-        for group in groups:
-            found = locate(row[field], group['alternatives'])
+        for group, typed in typed_groups:
+            found = locate(text, group['alternatives'], words=field_words) if field_words else []
             if found:
-                spellings = sorted({row[field][start:end] for start, end, _ in found})
-                typed = ' '.join(tokens(group['text']))
+                spellings = sorted({text[start:end] for start, end, _ in found})
                 terms.append({'query': group['text'], 'matched': spellings[:3], 'alias': any(key != typed for _, _, key in found)})
                 matched.setdefault(field, []).extend(found)
         if terms:

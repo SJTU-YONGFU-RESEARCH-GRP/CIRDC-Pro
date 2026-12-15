@@ -22,10 +22,12 @@ export default function AbstractPreview({number,preview,fetcher}:{number:string;
    if(!container||!original)return;
    const width=container.getBoundingClientRect().width;if(!width)return;
    const fragments=Array.from(original.querySelector('.abstract-copy')!.children) as HTMLElement[],oversized:number[]=[];
-   fragments.forEach((node,index)=>{
+   const overflows=fragments.map((node,index)=>{
     const math=node.querySelector<HTMLElement>('.katex'),overflow=!!math&&math.getBoundingClientRect().width>width+.5;
-    node.classList.toggle('math-overflow',overflow);if(overflow)oversized.push(index);
+    if(overflow)oversized.push(index);
+    return [node,overflow] as const;
    });
+   for(const [node,overflow] of overflows)node.classList.toggle('math-overflow',overflow);
    setWideKey(oversized.join(','));
    const measure=document.createElement('p');measure.className='snippet abstract-measure';measure.style.width=width+'px';measure.setAttribute('aria-hidden','true');
    const content=document.createElement('span');content.className='abstract-copy';measure.append(content);container.append(measure);
@@ -55,7 +57,14 @@ export default function AbstractPreview({number,preview,fetcher}:{number:string;
  useEffect(()=>{
   const node=expandedCopy.current;if(!expanded||!node)return;
   let frame=0,disposed=false;
-  const update=()=>{frame=0;const width=node.clientWidth;for(const part of node.querySelectorAll<HTMLElement>('.abstract-math')){const math=part.querySelector<HTMLElement>('.katex');part.classList.toggle('math-overflow',!!math&&math.getBoundingClientRect().width>width+.5);}};
+  const update=()=>{
+   frame=0;const width=node.clientWidth;
+   const pending=Array.from(node.querySelectorAll<HTMLElement>('.abstract-math')).map(part=>{
+    const math=part.querySelector<HTMLElement>('.katex');
+    return [part,!!math&&math.getBoundingClientRect().width>width+.5] as const;
+   });
+   for(const [part,overflow] of pending)part.classList.toggle('math-overflow',overflow);
+  };
   const schedule=()=>{if(!disposed&&!frame)frame=requestAnimationFrame(update);};
   const resize=new ResizeObserver(schedule);resize.observe(node);
   const mutation=new MutationObserver(schedule);mutation.observe(node,{childList:true,subtree:true});

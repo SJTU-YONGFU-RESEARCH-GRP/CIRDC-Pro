@@ -238,6 +238,44 @@ def summary(db, key):
     return value
 
 
+def summaries(db, keys):
+    """Batch version of summary(db, key) preserving input order without 3N+1 queries."""
+    ordered = list(dict.fromkeys(keys))
+    if not ordered:
+        return []
+    placeholders = ','.join('?' * len(ordered))
+    entities = {
+        r['identity_key']: dict(r)
+        for r in db.execute(f'SELECT * FROM author_entities WHERE identity_key IN ({placeholders})', ordered)
+    }
+    if not entities:
+        return [None for _ in keys]
+    stats_map = {
+        r['identity_key']: {'papers': r['papers'], 'first_year': r['first_year'], 'last_year': r['last_year']}
+        for r in db.execute(
+            'SELECT a.identity_key,COUNT(DISTINCT a.doc_id) AS papers,MIN(d.year) AS first_year,MAX(d.year) AS last_year '
+            'FROM paper_authors a CROSS JOIN docs d INDEXED BY docs_facets_by_id ON d.id=a.doc_id '
+            f'WHERE a.identity_key IN ({placeholders}) GROUP BY a.identity_key',
+            ordered,
+        )
+    }
+    variants_map = {}
+    for r in db.execute(
+        f'SELECT identity_key,name FROM author_names WHERE identity_key IN ({placeholders}) ORDER BY identity_key,name',
+        ordered,
+    ):
+        bucket = variants_map.setdefault(r['identity_key'], [])
+        if len(bucket) < 20:
+            bucket.append(r['name'])
+    result_by_key = {}
+    for key, value in entities.items():
+        value.update(stats_map.get(key, {'papers': 0, 'first_year': None, 'last_year': None}))
+        value['name_variants'] = variants_map.get(key, [])
+        value['profile_ref'] = {'source': value['source'], 'author_id': value['author_id']} if value['identified'] else None
+        result_by_key[key] = value
+    return [result_by_key.get(key) for key in keys]
+
+
 def find_authors(params):
     from .index import metadata
     query = str(params.get('q') or '').strip()
@@ -253,7 +291,7 @@ def find_authors(params):
                           'AND EXISTS (SELECT 1 FROM paper_authors a WHERE a.identity_key=e.identity_key) '
                           'ORDER BY e.identity_key LIMIT ?', (*args, cursor, size + 1)).fetchall()
         next_cursor = keys[size-1]['identity_key'] if len(keys) > size else None
-        items = [summary(db, row['identity_key']) for row in keys[:size]]
+        items = summaries(db, [row['identity_key'] for row in keys[:size]])
         unknown_sql, unknown_args = matching_keys(db, query, True)
         if query.isdigit():
             unidentified = 0

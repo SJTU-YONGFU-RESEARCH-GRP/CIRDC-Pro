@@ -39,7 +39,7 @@ def reconcile_enrichment(service, own_run):
 
 
 def work_metadata(service, run_id):
-    from .engine import FutureYearPending, atomic_write
+    from .engine import FutureYearPending, _completion_outcome, atomic_write
     store = service.store
     run = store.run(run_id)
     params, stats = run['params'], run['stats']
@@ -110,15 +110,25 @@ def work_metadata(service, run_id):
                     counts = store.counts(run_id)
                     stats['enrich_seeded'] = True
                     heartbeat('finished')
-                    state = 'partial' if any(counts.get(s) for s in ('failed', 'blocked', 'deferred')) else 'completed'
-                    store.set_run(run_id, status=state, stats=stats)
+                    state, error = _completion_outcome(counts)
+                    store.set_run(run_id, status=state, stats=stats, error=error)
                     return
                 store.task_state(task['id'], 'running')
                 cache = folder / (str(task['id']) + '.json')
                 try:
-                    value = json.loads(cache.read_text(encoding='utf-8')) if cache.exists() else None
-                    if value and value.get('scope_digest') != scope_digest(task):
-                        raise ValueError('Cached network result belongs to a different task scope')
+                    if cache.exists():
+                        try:
+                            value = json.loads(cache.read_text(encoding='utf-8'))
+                        except json.JSONDecodeError:
+                            cache.unlink(missing_ok=True)
+                            raise
+                        if not isinstance(value, dict):
+                            cache.unlink(missing_ok=True)
+                            raise ValueError('Cached network result is not a JSON object')
+                        if value.get('scope_digest') != scope_digest(task):
+                            raise ValueError('Cached network result belongs to a different task scope')
+                    else:
+                        value = None
                     if value is None:
                         future = pool.submit(network, task)
                         while True:

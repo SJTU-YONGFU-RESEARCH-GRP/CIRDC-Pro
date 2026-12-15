@@ -34,6 +34,11 @@ class Store:
             cur.execute(sql, params)
             return cur.fetchall()
 
+    def many(self, sql, params):
+        if params:
+            with self.db.cursor() as cur:
+                cur.executemany(sql, params)
+
     @contextmanager
     def transaction(self):
         try:
@@ -253,3 +258,7 @@ class LocalStore(Store):
     def query(self, sql, params=()):
         cur = self.db.execute(sql.replace('%s', '?'), params)
         return [dict(row) for row in cur.fetchall()] if cur.description else []
+
+    def many(self, sql, params):
+        if params:
+            self.db.executemany(sql.replace('%s', '?'), params)

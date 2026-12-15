@@ -14,6 +14,8 @@ from .store import Store
 
 VERSION = 1
 COMMENT = 'cirdc.references.v1'
+_INT_WIDTH_RE = re.compile(r'\b(int|bigint)\(\d+\)')
+_VERSION_RE = re.compile(r'[a-f0-9]{32}')
 TABLES = {
     'reference_schema_migrations': ('version,applied_at', 'version INT PRIMARY KEY,applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP'),
     'paper_reference_state': (
@@ -34,7 +36,10 @@ TABLES = {
 }
 
 
-def check(store):
+def check(store, force=False):
+    cache = getattr(store, '_optional_schemas', None)
+    if not force and isinstance(cache, dict) and cache.get(__name__) is True:
+        return True
     rows = store.execute('SELECT TABLE_NAME,TABLE_COMMENT,ENGINE,TABLE_COLLATION FROM information_schema.tables '
                          'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (' + ','.join(['%s'] * len(TABLES)) + ')', tuple(TABLES))
     if not rows:
@@ -58,7 +63,7 @@ def check(store):
             {'expected_total'} if name == 'paper_reference_snapshots' else {'target_number'} if name == 'paper_references' else {'applied_at'})
         for column in columns:
             key = column['Field']
-            kind = re.sub(r'\b(int|bigint)\(\d+\)', r'\1', column['Type'].lower())
+            kind = _INT_WIDTH_RE.sub(r'\1', column['Type'].lower())
             wanted_type = 'int' if name == 'reference_schema_migrations' and key == 'version' else types[key]
             if (kind != wanted_type or (key != 'applied_at' and (column['Null'] == 'YES') != (key in nullable))
                     or (column.get('Collation') and column['Collation'] != 'utf8mb4_bin')):
@@ -86,25 +91,27 @@ def check(store):
             raise ValueError('references_schema_mismatch')
     if [r['version'] for r in store.execute('SELECT version FROM reference_schema_migrations ORDER BY version')] != [VERSION]:
         raise ValueError('references_schema_mismatch')
+    if isinstance(cache, dict):
+        cache[__name__] = True
     return True
 
 
 def initialize(store):
     store.require_schema(force=True)
     with store.lock('references-schema'):
-        if not check(store):
+        if not check(store, force=True):
             for name, (_, fields) in TABLES.items():
                 store.execute('CREATE TABLE `' + name + '` (' + fields + ') ENGINE=InnoDB '
                               "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='" + COMMENT + "'")
             store.execute('INSERT INTO reference_schema_migrations(version) VALUES (%s)', (VERSION,))
             store.db.commit()
-        check(store)
+        check(store, force=True)
     return {'status': 'ready', 'reference_schema_version': VERSION}
 
 
-def require(store):
-    store.require_schema()
-    if not check(store):
+def require(store, force=False):
+    store.require_schema(force=force)
+    if not (check(store, force=True) if force else check(store)):
         raise ValueError('references_not_initialized')
 
 
@@ -186,7 +193,7 @@ def apply_result(store, task, value):
         store.execute('UPDATE tasks SET status=%s,error=%s WHERE id=%s', (state, error[:64], task['id']))
     else:
         result = value['records']
-        if result['number'] != number or not re.fullmatch('[a-f0-9]{32}', result['version']):
+        if result['number'] != number or not _VERSION_RE.fullmatch(result['version']):
             raise ValueError('Reference snapshot identity differs')
         if result['state'] not in ('complete', 'no_data', 'unavailable', 'partial', 'blocked', 'failed'):
             raise ValueError('Invalid reference result state')
@@ -309,7 +316,7 @@ def read(store, number, offset=0, limit=50, version=None, order=None):
     article_id(number)
     if not 0 <= offset <= 10000000 or not 1 <= limit <= 100 or (order is not None and order < 1):
         raise ReferenceReadError('invalid_reference_page')
-    if version is not None and not re.fullmatch('[a-f0-9]{32}', version):
+    if version is not None and not _VERSION_RE.fullmatch(version):
         raise ReferenceReadError('invalid_reference_version')
     if not store.execute('SELECT number FROM papers WHERE number=%s', (number,)):
         raise ReferenceReadError('not_found')

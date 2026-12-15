@@ -339,6 +339,20 @@ class Service:
                 if (len(parts) == 4 and parts[:2] == ['articleInfo', 'Journals']
                         and parts[3].endswith('.json') and parts[3][:-5].isdigit()):
                     saved_years.setdefault(parts[2], set()).add(int(parts[3][:-5]))
+        recently_checked = set()
+        if not params.get('verify_all') and params.get('year') is None:
+            if params.get('publication'):
+                pub = str(params['publication'])
+                cursor_rows = self.store.execute(
+                    'SELECT path FROM sync_cursors WHERE path LIKE %s '
+                    'AND checked_at > CURRENT_TIMESTAMP - INTERVAL 7 DAY',
+                    (f'articleInfo/%/{pub}/%',),
+                )
+            else:
+                cursor_rows = self.store.execute(
+                    'SELECT path FROM sync_cursors WHERE checked_at > CURRENT_TIMESTAMP - INTERVAL 7 DAY'
+                )
+            recently_checked = {row['path'] for row in cursor_rows}
         for kind, index in self.indexes().items():
             items = []
             venue_rows = []
@@ -362,9 +376,7 @@ class Service:
                     for year in years:
                         path = f'articleInfo/Journals/{number}/{year}.json'
                         # Historic complete snapshots are retained; missing snapshots and recent years are refreshed.
-                        checked = [] if params.get('verify_all') else self.store.execute('SELECT path FROM sync_cursors WHERE path=%s '
-                                                     'AND checked_at > CURRENT_TIMESTAMP - INTERVAL 7 DAY', (path,))
-                        if not params.get('year') and year < now - 1 and checked:
+                        if not params.get('year') and year < now - 1 and path in recently_checked:
                             continue
                         items.append((path, {'kind': kind, 'number': str(number), 'year': year, 'path': path}))
                 else:
@@ -374,9 +386,7 @@ class Service:
                         if not child or (params.get('year') is not None and year != str(params['year'])):
                             continue
                         path = f'articleInfo/Conferences/{number}/{child}.json'
-                        checked = [] if params.get('verify_all') else self.store.execute('SELECT path FROM sync_cursors WHERE path=%s '
-                                                     'AND checked_at > CURRENT_TIMESTAMP - INTERVAL 7 DAY', (path,))
-                        if not params.get('year') and year.isdigit() and int(year) < now - 1 and checked:
+                        if not params.get('year') and year.isdigit() and int(year) < now - 1 and path in recently_checked:
                             continue
                         items.append((path, {'kind': kind, 'number': child, 'year': None, 'path': path}))
             for offset in range(0, len(venue_rows), 500):
@@ -542,6 +552,8 @@ class Service:
     def _enrich(self, run_id, payload, stats, document=None):
         require_maintenance_scope(payload)
         paper = self.store.paper(payload['number'])
+        if paper is None:
+            raise ValueError('Selected paper is absent from the database')
         if (paper['abstract_state'] in ('complete', 'no_data')
                 and paper['keywords_state'] in ('complete', 'no_data')):
             return
@@ -551,7 +563,7 @@ class Service:
         for file in files:
             values = self.storage.read_json(file['path'], [])
             for i, row in enumerate(values):
-                if str(row.get('articleNumber')) == payload['number']:
+                if isinstance(row, dict) and str(row.get('articleNumber')) == payload['number']:
                     values[i] = merge(row, update)
             self.store.stage_export(run_id, file['path'], values)
         self.store.db.commit()
@@ -655,9 +667,10 @@ class Service:
                             skip = False
                             if kind == 'enrich':
                                 paper = self.store.paper(task['payload']['number'])
-                                skip = (not task['payload'].get('refresh_existing')
-                                        and paper['abstract_state'] in ('complete', 'no_data')
-                                        and paper['keywords_state'] in ('complete', 'no_data'))
+                                skip = (paper is None
+                                        or (not task['payload'].get('refresh_existing')
+                                            and paper['abstract_state'] in ('complete', 'no_data')
+                                            and paper['keywords_state'] in ('complete', 'no_data')))
                             self.store.task_state(task['id'], 'running')
                             active[pool.submit(network, task, skip)] = task
                             stats['inflight_tasks_peak'] = max(stats.get('inflight_tasks_peak', 0), len(active))

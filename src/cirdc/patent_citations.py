@@ -13,6 +13,10 @@ from .citations import save_availability
 
 GROUPS = ('patent',)
 COMMENT = 'cirdc.patent_citations.v1'
+_COLUMN_DEF_RE = re.compile(r'(?:^|,)([a-z_]+) ((?:VARCHAR|CHAR|DATETIME)\(\d+\)|INT(?: UNSIGNED)?|BIGINT|LONGTEXT|TIMESTAMP)([^,]*)')
+_INT_WIDTH_RE = re.compile(r'\b(int|bigint)\(\d+\)')
+_PRIMARY_KEY_RE = re.compile(r'PRIMARY KEY\(([^)]+)\)')
+_VERSION_RE = re.compile(r'[a-f0-9]{32}')
 TABLES = {
  'patent_citation_schema_migrations': 'version INT PRIMARY KEY,applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
  'paper_patent_citation_state': 'number VARCHAR(64) PRIMARY KEY,state VARCHAR(24) NOT NULL,version CHAR(32) NULL,'
@@ -26,7 +30,10 @@ TABLES = {
 }
 
 
-def check(store):
+def check(store, force=False):
+    cache = getattr(store, '_optional_schemas', None)
+    if not force and isinstance(cache, dict) and cache.get(__name__) is True:
+        return True
     rows = store.execute('SELECT TABLE_NAME,TABLE_COMMENT,ENGINE,TABLE_COLLATION FROM information_schema.TABLES '
                          'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (' + ','.join(['%s'] * len(TABLES)) + ')', tuple(TABLES))
     if not rows:
@@ -37,12 +44,12 @@ def check(store):
         name = row['TABLE_NAME']
         if row['TABLE_COMMENT'] != COMMENT or row['ENGINE'] != 'InnoDB' or row['TABLE_COLLATION'] != 'utf8mb4_bin':
             raise ValueError('patent_citations_schema_mismatch')
-        definitions = list(re.finditer(r'(?:^|,)([a-z_]+) ((?:VARCHAR|CHAR|DATETIME)\(\d+\)|INT(?: UNSIGNED)?|BIGINT|LONGTEXT|TIMESTAMP)([^,]*)', TABLES[name]))
+        definitions = list(_COLUMN_DEF_RE.finditer(TABLES[name]))
         columns = store.execute('SHOW FULL COLUMNS FROM `' + name + '`')
         if [c['Field'] for c in columns] != [d[1] for d in definitions]:
             raise ValueError('patent_citations_schema_mismatch')
         for column, definition in zip(columns, definitions):
-            kind = re.sub(r'\b(int|bigint)\(\d+\)', r'\1', column['Type'].lower())
+            kind = _INT_WIDTH_RE.sub(r'\1', column['Type'].lower())
             nullable = 'NOT NULL' not in definition[3] and 'PRIMARY KEY' not in definition[3]
             if (kind != definition[2].lower() or
                 (column['Field'] != 'applied_at' and (column['Null'] == 'YES') != nullable) or
@@ -57,7 +64,7 @@ def check(store):
             if bool(key['Non_unique']) != (key['Key_name']!='PRIMARY') or key['Sub_part'] is not None:
                 raise ValueError('patent_citations_schema_mismatch')
             indexes.setdefault(key['Key_name'], []).append(key['Column_name'])
-        primary = re.search(r'PRIMARY KEY\(([^)]+)\)', TABLES[name])
+        primary = _PRIMARY_KEY_RE.search(TABLES[name])
         expected = {'PRIMARY': primary[1].split(',') if primary else ['version' if name == 'patent_citation_schema_migrations' else 'number']}
         if name == 'paper_patent_citation_state':
             expected['patent_citation_queue'] = ['state', 'number']
@@ -65,26 +72,28 @@ def check(store):
             raise ValueError('patent_citations_schema_mismatch')
     if [r['version'] for r in store.execute('SELECT version FROM patent_citation_schema_migrations')] != [1]:
         raise ValueError('patent_citations_schema_mismatch')
+    if isinstance(cache, dict):
+        cache[__name__] = True
     return True
 
 
-def require(store):
-    store.require_schema()
-    if not check(store):
+def require(store, force=False):
+    store.require_schema(force=force)
+    if not (check(store, force=True) if force else check(store)):
         raise ValueError('patent_citations_not_initialized')
 
 
 def initialize(store):
     from .citations import require as require_citations
-    require_citations(store)
+    require_citations(store, force=True)
     store.require_schema(force=True)
     with store.lock('patent-citations-schema'):
-        if not check(store):
+        if not check(store, force=True):
             for name, fields in TABLES.items():
                 store.execute('CREATE TABLE `' + name + '` (' + fields + ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='" + COMMENT + "'")
             store.execute('INSERT INTO patent_citation_schema_migrations(version) VALUES (1)')
             store.db.commit()
-        check(store)
+        check(store, force=True)
     return {'status': 'ready', 'citation_schema_version': 1}
 
 
@@ -163,7 +172,7 @@ def apply_result(store, task, value):
     state = 'blocked' if value.get('error') in ('access_restricted', 'access_denied') else 'failed'
     error = value.get('error') or 'worker_error'
     if isinstance(result, dict):
-        if result.get('number') != number or not re.fullmatch('[a-f0-9]{32}', result.get('version', '')):
+        if result.get('number') != number or not _VERSION_RE.fullmatch(result.get('version', '')):
             raise ValueError('Citation snapshot identity differs')
         state, error, version = result['state'], result.get('error'), result['version']
         if state not in ('complete', 'no_data', 'unavailable', 'partial', 'blocked', 'failed'):
@@ -244,7 +253,7 @@ def read(store, number, group='patent', offset=0, limit=50, version=None):
     article_id(number)
     if group not in GROUPS or not 0 <= offset <= 10000000 or not 1 <= limit <= 100:
         raise ReferenceReadError('invalid_patent_citation_page')
-    if version is not None and not re.fullmatch('[a-f0-9]{32}', version):
+    if version is not None and not _VERSION_RE.fullmatch(version):
         raise ReferenceReadError('invalid_patent_citation_version')
     if not store.execute('SELECT number FROM papers WHERE number=%s', (number,)):
         raise ReferenceReadError('not_found')

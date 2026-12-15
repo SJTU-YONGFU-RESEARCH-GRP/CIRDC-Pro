@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import hashlib
 import json
 import re
@@ -216,27 +218,41 @@ def _fetch_arxiv_window(
     arxiv_view = 'top' if view == 'top' else ''
     cursor = None
     if offset > 0:
-        # Build a valid arXiv offset cursor via the catalog's own search signature.
-        probe = arxiv_catalog.search(
-            query,
-            limit=1,
-            cursor=None,
-            field=field,
-            sort=sort,
-            view='',
-            k=str(top_k),
-            terms=terms or 'expand',
-            category=category,
-            year_from=year_from,
-            year_to=year_to,
-            totals='defer',
-        )
-        if probe.get('next_cursor'):
-            raw = json.loads(base64.urlsafe_b64decode(probe['next_cursor'] + '===').decode('utf-8'))
-            raw['offset'] = offset
-            cursor = base64.urlsafe_b64encode(json.dumps(raw).encode('utf-8')).decode('ascii')
+        if hasattr(arxiv_catalog, 'offset_cursor'):
+            cursor = arxiv_catalog.offset_cursor(
+                query,
+                offset,
+                field=field,
+                sort=sort,
+                view=arxiv_view,
+                k=str(top_k),
+                terms=terms or 'expand',
+                category=category,
+                year_from=year_from,
+                year_to=year_to,
+            )
         else:
-            return {'entries': [], 'total': 0 if arxiv_totals != 'defer' else None, 'total_exact': True, 'partial': False, 'has_more': False}
+            # Fallback for custom/mock catalogs without offset_cursor().
+            probe = arxiv_catalog.search(
+                query,
+                limit=1,
+                cursor=None,
+                field=field,
+                sort=sort,
+                view='',
+                k=str(top_k),
+                terms=terms or 'expand',
+                category=category,
+                year_from=year_from,
+                year_to=year_to,
+                totals='defer',
+            )
+            if probe.get('next_cursor'):
+                raw = json.loads(base64.urlsafe_b64decode(probe['next_cursor'] + '===').decode('utf-8'))
+                raw['offset'] = offset
+                cursor = base64.urlsafe_b64encode(json.dumps(raw).encode('utf-8')).decode('ascii')
+            else:
+                return {'entries': [], 'total': 0 if arxiv_totals != 'defer' else None, 'total_exact': True, 'partial': False, 'has_more': False}
 
     result = arxiv_catalog.search(
         query,
@@ -264,13 +280,19 @@ def _fetch_arxiv_window(
     }
 
 
-def _english_concepts(query: str) -> str:
-    """Translate known Chinese IC concepts for the English indexes in a mixed query."""
+@lru_cache(maxsize=1)
+def _english_concept_matcher():
     from .cnki import CONCEPTS
     translations = {form: next((f for f in concept['forms'] if f.isascii()), form)
                     for concept in CONCEPTS for form in concept['forms'] if not form.isascii()}
     # Quoted text is literal. Longest phrases win over their shorter concepts.
     pattern = re.compile(r'"[^"]*"|“[^”]*”|' + '|'.join(re.escape(f) for f in sorted(translations, key=len, reverse=True)))
+    return pattern, translations
+
+
+def _english_concepts(query: str) -> str:
+    """Translate known Chinese IC concepts for the English indexes in a mixed query."""
+    pattern, translations = _english_concept_matcher()
     return pattern.sub(lambda m: translations.get(m[0], m[0]), query)
 
 
@@ -598,6 +620,7 @@ def unified_search(
 
     previously_partial = set(cursor_state['partial_sources'])
 
+    pending_tasks: list[tuple[str, Callable[[], tuple[dict[str, Any], list[dict[str, Any]]]]]] = []
     if run_ieee:
         if cursor_state['ieee_done'] and totals_mode != 'only':
             was_partial = 'ieee' in previously_partial
@@ -625,20 +648,18 @@ def unified_search(
             for key in IEEE_FILTER_KEYS:
                 if params.get(key):
                     ieee_params[key] = str(params[key])
-            try:
-                ieee_window = _fetch_ieee_window(
+
+            def _run_ieee_task(p=ieee_params):
+                return _fetch_ieee_window(
                     ieee_search,
-                    ieee_params,
+                    p,
                     cursor_state['ieee_cursor'],
                     cursor_state['ieee_skip'],
                     limit,
                     totals_mode,
-                )
-                _mark_ok('ieee', ieee_window)
-            except ValueError:
-                raise
-            except (sqlite3.Error, OSError, RuntimeError):
-                _mark_temporary_error('ieee')
+                ), []
+
+            pending_tasks.append(('ieee', _run_ieee_task))
 
     if run_arxiv:
         if cursor_state['arxiv_done'] and totals_mode != 'only':
@@ -660,8 +681,9 @@ def unified_search(
                 arxiv_window = {'entries': [], 'total': 0 if totals_mode != 'defer' else None, 'total_exact': True, 'partial': False, 'has_more': False}
                 _mark_ok('arxiv', arxiv_window)
             else:
-                try:
-                    arxiv_window = _fetch_arxiv_window(
+                def _run_arxiv_task(a_low=arxiv_low, a_high=arxiv_high):
+                    local_notes: list[dict[str, Any]] = []
+                    win = _fetch_arxiv_window(
                         arxiv_catalog,
                         query=english_query,
                         field=field,
@@ -670,19 +692,17 @@ def unified_search(
                         top_k=top_k,
                         terms=terms,
                         category=category,
-                        year_from=arxiv_low,
-                        year_to=arxiv_high,
+                        year_from=a_low,
+                        year_to=a_high,
                         totals_mode=totals_mode,
                         include_dates=include_dates,
-                        source_notes=source_notes,
+                        source_notes=local_notes,
                         offset=cursor_state['arxiv_offset'],
                         need=limit,
                     )
-                    _mark_ok('arxiv', arxiv_window)
-                except ValueError:
-                    raise
-                except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
-                    _mark_temporary_error('arxiv')
+                    return win, local_notes
+
+                pending_tasks.append(('arxiv', _run_arxiv_task))
 
     cnki_window = None
     if run_cnki:
@@ -696,15 +716,53 @@ def unified_search(
                 'partial': was_partial,
                 'has_more': False,
             }
+            _mark_ok('cnki', cnki_window)
         else:
             attempted += 1
-            try:
-                cnki_window = _fetch_cnki_window(cnki_catalog, params, query, field, sort, normalized_view, top_k,
-                    terms, low, high, totals_mode, cursor_state['cnki_cursor'], cursor_state['cnki_skip'], limit)
-            except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
-                _mark_temporary_error('cnki')
-        if cnki_window is not None:
-            _mark_ok('cnki', cnki_window)
+
+            def _run_cnki_task():
+                return _fetch_cnki_window(
+                    cnki_catalog, params, query, field, sort, normalized_view, top_k,
+                    terms, low, high, totals_mode, cursor_state['cnki_cursor'], cursor_state['cnki_skip'], limit
+                ), []
+
+            pending_tasks.append(('cnki', _run_cnki_task))
+
+    def _exec_task(name: str, fn: Callable[[], tuple[dict[str, Any], list[dict[str, Any]]]]):
+        try:
+            win, notes = fn()
+            return ('ok', win, notes)
+        except ValueError:
+            if name in ('ieee', 'arxiv'):
+                raise
+            return ('err', None, [])
+        except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
+            return ('err', None, [])
+
+    task_outcomes: dict[str, tuple[str, Any, list[dict[str, Any]]]] = {}
+    if len(pending_tasks) > 1:
+        with ThreadPoolExecutor(max_workers=len(pending_tasks)) as pool:
+            futures = [(name, pool.submit(_exec_task, name, fn)) for name, fn in pending_tasks]
+            for name, fut in futures:
+                task_outcomes[name] = fut.result()
+    elif len(pending_tasks) == 1:
+        name, fn = pending_tasks[0]
+        task_outcomes[name] = _exec_task(name, fn)
+
+    for name, _ in pending_tasks:
+        status, win, notes = task_outcomes[name]
+        if notes:
+            source_notes.extend(notes)
+        if status == 'ok':
+            if name == 'ieee':
+                ieee_window = win
+            elif name == 'arxiv':
+                arxiv_window = win
+            elif name == 'cnki':
+                cnki_window = win
+            _mark_ok(name, win)
+        else:
+            _mark_temporary_error(name)
 
     windows = {'ieee': ieee_window, 'arxiv': arxiv_window, 'cnki': cnki_window}
     entries = {name: (window or {}).get('entries', []) for name, window in windows.items()}

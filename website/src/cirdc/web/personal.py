@@ -155,17 +155,28 @@ class Personal:
     def state(self, username, identities):
         identities = list(identities)[:200]
         result = {}
-        with self.accounts.db() as db:
-            for source, paper_id, version in identities:
-                if source == 'arxiv' and not version:
-                    rows = db.execute('SELECT id,version FROM favorites WHERE username=? AND source=? AND paper_id=?',
-                                      (username, source, paper_id)).fetchall()
-                    result[f'{source}:{paper_id}'] = {'versions': {str(r['version']): r['id'] for r in rows}}
-                    continue
-                row = db.execute('SELECT id FROM favorites WHERE username=? AND source=? AND paper_id=? AND version=?',
-                                 (username, source, paper_id, version)).fetchone()
+        if not identities:
+            return {'items': result}
+        by_source = {}
+        for source, paper_id, _version in identities:
+            by_source.setdefault(source, set()).add(paper_id)
+        found = {}
+        with self.accounts.ro_db() as db:
+            for source, paper_ids in by_source.items():
+                ids = list(paper_ids)
+                placeholders = ','.join('?' * len(ids))
+                for row in db.execute(
+                    f'SELECT id,paper_id,version FROM favorites WHERE username=? AND source=? AND paper_id IN ({placeholders})',
+                    (username, source, *ids),
+                ):
+                    found.setdefault((source, row['paper_id']), {})[row['version']] = row['id']
+        for source, paper_id, version in identities:
+            versions = found.get((source, paper_id), {})
+            if source == 'arxiv' and not version:
+                result[f'{source}:{paper_id}'] = {'versions': {str(v): fav_id for v, fav_id in versions.items()}}
+            else:
                 key = f'{source}:{paper_id}' + (f':{version}' if source == 'arxiv' else '')
-                result[key] = row['id'] if row else None
+                result[key] = versions.get(version)
         return {'items': result}
 
     @staticmethod
@@ -194,7 +205,7 @@ class Personal:
         if cursor is not None:
             clauses.append('id<?')
             values.append(cursor)
-        with self.accounts.db() as db:
+        with self.accounts.ro_db() as db:
             rows = [dict(r) for r in db.execute('SELECT id,source,paper_id,version,identifier,title,year,created FROM favorites '
                                                 'WHERE ' + ' AND '.join(clauses) + ' ORDER BY id DESC LIMIT ?',
                                                 (*values, limit + 1))]
@@ -248,7 +259,7 @@ class Personal:
                 row['latest_version'] = max(v['version'] for v in paper['versions'])
 
     def owned(self, username, ids):
-        with self.accounts.db() as db:
+        with self.accounts.ro_db() as db:
             rows = {r['id']: dict(r) for r in db.execute(
                 'SELECT id,source,paper_id,version,identifier,title,year FROM favorites WHERE username=? AND id IN ('
                 + ','.join('?' * len(ids)) + ')', (username, *ids))}

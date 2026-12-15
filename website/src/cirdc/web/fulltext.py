@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from datetime import datetime, timezone
@@ -347,6 +348,7 @@ def status_from(db):
 
 
 _STATUS = {}
+_STATUS_LOCK = threading.Lock()
 
 
 def status():
@@ -355,14 +357,16 @@ def status():
         return {'enabled': False, 'phase': 'missing', 'documents': 0, 'cataloged': 0, 'pending': 0}
     snapshot = path().stat()
     key = (snapshot.st_ino, snapshot.st_mtime_ns, snapshot.st_size)
-    if _STATUS.get('key') == key:
-        return dict(_STATUS['value'])
-    with closing(connect('fulltext.sqlite')) as db:
+    with _STATUS_LOCK:
+        if _STATUS.get('key') == key:
+            return dict(_STATUS['value'])
+    with closing(connect('fulltext.sqlite', read_only=True)) as db:
         try:
             value = status_from(db)
         except sqlite3.OperationalError:
             return {'enabled': False, 'phase': 'missing', 'documents': 0, 'cataloged': 0, 'pending': 0}
-    _STATUS.update(key=key, value=value)
+    with _STATUS_LOCK:
+        _STATUS.update(key=key, value=value)
     return dict(value)
 
 
@@ -435,14 +439,43 @@ def public_passage(row, ranges, query_plan, mode):
 
 
 def paper_hits(db, number, query_plan, mode, prefix=''):
-    rows = db.execute('SELECT ordinal,kind,section,section_id,text,version FROM ' + prefix + 'passages '
-                      'WHERE number=? ORDER BY ordinal', (number,)).fetchall()
+    if mode != 'approximate':
+        expression = mode_expression(query_plan, mode)
+        rows = db.execute(
+            'SELECT p.ordinal,p.kind,p.section,p.section_id,p.text,p.version FROM '
+            + prefix + 'passage_search CROSS JOIN ' + prefix + 'passages p ON p.id=passage_search.rowid '
+            'WHERE passage_search MATCH ? AND p.number=? ORDER BY p.ordinal',
+            (expression, number),
+        ).fetchall()
+    else:
+        rows = db.execute('SELECT ordinal,kind,section,section_id,text,version FROM ' + prefix + 'passages '
+                          'WHERE number=? ORDER BY ordinal', (number,)).fetchall()
     groups, hits = alternatives(query_plan, mode), []
     for row in rows:
         ranges = match_passage(row['text'], groups, mode)
         if ranges is not None:
             hits.append((row, ranges))
     return hits
+
+
+def _batch_paper_hits(db, numbers, query_plan, mode, prefix=''):
+    if not numbers or mode == 'approximate':
+        return {number: paper_hits(db, number, query_plan, mode, prefix) for number in numbers}
+    expression = mode_expression(query_plan, mode)
+    marks = ','.join('?' for _ in numbers)
+    groups = alternatives(query_plan, mode)
+    hits_by_number = {number: [] for number in numbers}
+    rows = db.execute(
+        'SELECT p.number,p.ordinal,p.kind,p.section,p.section_id,p.text,p.version FROM '
+        + prefix + 'passage_search CROSS JOIN ' + prefix + 'passages p ON p.id=passage_search.rowid '
+        'WHERE passage_search MATCH ? AND p.number IN (' + marks + ') ORDER BY p.number,p.ordinal',
+        (expression, *numbers),
+    ).fetchall()
+    for row in rows:
+        ranges = match_passage(row['text'], groups, mode)
+        if ranges is not None:
+            hits_by_number[row['number']].append((row, ranges))
+    return hits_by_number
 
 
 def public_plan(query_plan, mode, terms):
@@ -611,8 +644,9 @@ def search_body(params):
             rows = rows[:size]
             for row in rows:
                 row.setdefault('best', None)
+        batched_hits = _batch_paper_hits(db, [row['number'] for row in rows], query_plan, mode, 'ft.')
         for position, row in enumerate(rows, 1):
-            found = paper_hits(db, row['number'], query_plan, mode, 'ft.')
+            found = batched_hits[row['number']]
             # Show the passages matching the most query parts, in reading order.
             best = sorted(found, key=lambda hit: (-len({key for _, _, key in hit[1]}), hit[0]['kind'] == 'heading', hit[0]['ordinal']))[:3]
             row['passages'] = [public_passage(hit, ranges, query_plan, mode) for hit, ranges in best]
@@ -637,7 +671,7 @@ def paper_passages(number, params):
     limit = max(1, min(200, int(params.get('limit', 50))))
     if not path().exists():
         return {'number': number, 'state': 'disabled', 'items': [], 'total': 0, 'next_offset': None}
-    with closing(connect('fulltext.sqlite')) as db:
+    with closing(connect('fulltext.sqlite', read_only=True)) as db:
         state, version = paper_state(db, number)
         result = {'number': number, 'state': state, 'version': version, 'items': [], 'total': 0, 'next_offset': None}
         if state != 'indexed' or not query:

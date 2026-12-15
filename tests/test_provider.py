@@ -45,7 +45,7 @@ def test_access_response_is_not_empty_success(tmp_path, monkeypatch, status):
     with pytest.raises(UpstreamError) as error:
         p.search_all('4', 2026)
     assert error.value.code == 'access_restricted'
-    assert session.request.call_count == 3
+    assert session.request.call_count == 1
 
 
 def test_valid_empty_response_is_distinct(tmp_path, monkeypatch):
@@ -134,3 +134,38 @@ def test_config_does_not_expose_credentials(tmp_path):
     assert 'do-not-expose' not in repr(c)
     with pytest.raises(ValueError):
         c.destination('../escape.json')
+
+
+def test_parse_failed_does_not_retry_while_http_error_retries(tmp_path, monkeypatch):
+    bad = response(text='<html>not json</html>')
+    bad.json.side_effect = ValueError('not json')
+    p, session = client(tmp_path, monkeypatch, [bad, bad, bad])
+    with pytest.raises(UpstreamError) as error:
+        p.request('GET', '/rest/search')
+    assert error.value.code == 'parse_failed'
+    assert session.request.call_count == 1
+
+    p2, session2 = client(tmp_path, monkeypatch, [response(status=503), response(status=503), response({'ok': True})])
+    assert p2.request('GET', '/rest/search') == {'ok': True}
+    assert session2.request.call_count == 3
+
+
+def test_relationships_handles_zero_none_and_invalid_citation_counts(tmp_path, monkeypatch):
+    for payload in ({'ieeeCitationCount': 0}, {'ieeeCitationCount': '0'}, {'ieeeCitationCount': None}, {}):
+        p, session = client(tmp_path, monkeypatch, [response(payload)])
+        assert p.relationships('123', 'citations') == []
+        assert session.request.call_count == 1
+
+    for bad_count in ('abc', True, -1):
+        p, session = client(tmp_path, monkeypatch, [response({'ieeeCitationCount': bad_count})])
+        with pytest.raises(UpstreamError) as error:
+            p.relationships('123', 'citations')
+        assert error.value.code == 'parse_failed'
+        assert session.request.call_count == 1
+
+    p, session = client(tmp_path, monkeypatch, [
+        response({'ieeeCitationCount': 2}),
+        response({'paperCitations': None}),
+    ])
+    assert p.relationships('123', 'citations') == []
+    assert session.request.call_count == 2

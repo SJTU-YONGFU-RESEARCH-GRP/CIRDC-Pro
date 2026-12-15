@@ -2,8 +2,6 @@ import FavoriteButton from './FavoriteButton';
 import {useFavoriteStates,type FavoriteTarget} from './favorites';
 import {useAccount} from './account';
 import React,{useCallback,useEffect,useId,useMemo,useRef,useState} from 'react';
-import ArxivPage from './ArxivPage';
-import CnkiPage from './CnkiPage';
 import CnkiFilters,{cnkiFlagLabels,cnkiFundFilterLabels,type CnkiFilterOverview} from './CnkiFilters';
 import CnkiNativeBadges from './CnkiNativeBadges';
 import CnkiTrackBadges from './CnkiTrackBadges';
@@ -25,7 +23,7 @@ import PaperSelectionToolbar from './PaperSelectionToolbar';
 import {HomeOverview,type CnkiOverviewCount} from './Overview';
 import {validCount} from './homeOverview';
 import SearchInsights,{IdentifierFallbackBanner,MatchReasons,PassageHits as IeeePassageHits,Highlighted} from './SearchInsights';
-import PaperDetail,{readingHref} from './PaperDetail';
+import {readingHref} from './pdfStatus';
 import PaperSearchControls from './PaperSearchControls';
 import {AuthorLinks,AuthorSearch} from './AuthorSearch';
 import {VenueFamilyFilter,VenueTags} from './VenueTags';
@@ -39,6 +37,9 @@ import {resultSelection} from './resultSelection';
 import {activeEntries,clearIdentifierFallbackFilters,configuredSources,cnkiKeys,effectiveSort,fieldOnlySource,fieldsFor,filtersFromSearch,blankFilters,mergeSourceState,paperKey,parseIdentifierFallback,parsePaperKey,requestParams,searchHref,selectedSources,toggleSource,type IdentifierFallback,type MergedSourceState,type Source,type SourceStatus,type UnifiedFilters} from './unifiedSearch';
 import type {FulltextStatus,Index,Paper,Passage,QueryInfo,Venue} from './types';
 import './arxiv.css';
+const ArxivPage=React.lazy(()=>import('./ArxivPage'));
+const CnkiPage=React.lazy(()=>import('./CnkiPage'));
+const PaperDetail=React.lazy(()=>import('./PaperDetail'));
 const BatchDownloadDialog=React.lazy(()=>import('./BatchDownloadDialog'));
 const CitationDialog=React.lazy(()=>import('./CitationDialog'));
 const sidebarQuery='(min-width:1024px)',restoreKey='cirdc.search.restore.v1';
@@ -91,13 +92,14 @@ function batchSource(keys:string[]):Source{
 function favoriteTarget(row:Row):FavoriteTarget{return row.source==='cnki'?{source:'cnki',paperId:row.paper.paper_id}:row.source==='ieee'?{source:'ieee',paperId:String(row.paper.number)}:{source:'arxiv',paperId:row.paper.paper_id,version:row.paper.requested_version||'latest'};}
 
 export default function ReaderPage(){
- return /^\/cnki\/papers\/\d+$/.test(location.pathname)?<CnkiPage/>:/^\/arxiv\/papers\/\d+$/.test(location.pathname)?<ArxivPage/>:<UnifiedSearchPage/>;
+ return /^\/cnki\/papers\/\d+$/.test(location.pathname)?<React.Suspense fallback={null}><CnkiPage/></React.Suspense>:/^\/arxiv\/papers\/\d+$/.test(location.pathname)?<React.Suspense fallback={null}><ArxivPage/></React.Suspense>:<UnifiedSearchPage/>;
 }
 function SourcePicker({value,disabled,onChange}:{value:string;disabled:boolean;onChange:(value:string)=>void}){
  const chosen=selectedSources(value);
  return <fieldset className="search-sources" disabled={disabled}><legend className="sr-only">{t('检索来源')}</legend>{configuredSources().map(source=>{const only=chosen.length===1&&chosen[0]===source;return <label key={source} className="search-source" title={only?t('至少保留一个来源'):undefined}><input type="checkbox" checked={chosen.includes(source)} aria-disabled={only||undefined} onChange={e=>{if(!only)onChange(toggleSource(value,source,e.target.checked));}}/><span>{t(sourceLabel[source])}</span></label>;})}</fieldset>;
 }
 function SourceBadge({source}:{source:Source}){return <span className="source-badge" data-source={source}>{t(sourceLabel[source])}</span>;}
+function snippetPreview(value?:string){if(!value)return '';return value.length>400&&!/[$\\]/.test(value)?value.slice(0,400):value;}
 
 function UnifiedSearchPage(){
  const language=useLanguage();
@@ -111,7 +113,7 @@ function UnifiedSearchPage(){
  // The sidebar is always shown on wide screens; narrower screens fold it into a disclosure.
  const [filtersOpen,setFiltersOpen]=useState(()=>window.matchMedia(sidebarQuery).matches);
  useEffect(()=>{const media=window.matchMedia(sidebarQuery),change=()=>{if(media.matches)setFiltersOpen(true);};media.addEventListener('change',change);return()=>media.removeEventListener('change',change);},[]);
- const latestRequest=useRef(0),countAbort=useRef<AbortController|null>(null),countFrames=useRef<number[]>([]),venuesRequest=useRef<Promise<void>|null>(null);
+ const latestRequest=useRef(0),searchAbort=useRef<AbortController|null>(null),countAbort=useRef<AbortController|null>(null),countFrames=useRef<number[]>([]),venuesRequest=useRef<Promise<void>|null>(null);
  const [countFailed,setCountFailed]=useState(false),[venuesFailed,setVenuesFailed]=useState(false);
  const [insight,setInsight]=useState<{query?:QueryInfo;fulltext?:FulltextStatus|null;exact:boolean}>({exact:true});
  const [identifierFallback,setIdentifierFallback]=useState<IdentifierFallback>();
@@ -122,11 +124,13 @@ function UnifiedSearchPage(){
  const sourceStateRef=useRef<MergedSourceState|undefined>(undefined);
  const rowInfo=sourceState?.sources,notes=sourceState?.notes??[];
  const [detail,setDetail]=useState<string|null>(window.location.pathname.match(/^\/papers\/(\d+)/)?.[1]||null);
+ const detailRef=useRef(detail);
+ detailRef.current=detail;
  const sources=selectedSources(applied.sources),draftSources=selectedSources(filters.sources),ieee=draftSources.includes('ieee'),arxiv=draftSources.includes('arxiv'),cnki=draftSources.includes('cnki'),both=draftSources.length>1;
  useEffect(()=>{if(draftSources.length===1&&cnki)setFiltersOpen(true);},[filters.sources]);
  useEffect(()=>{try{localStorage.setItem(pageSizePreference,applied.limit);}catch{/* The URL still preserves this setting. */}},[applied.limit]);
  function cancelCount(){countAbort.current?.abort();countFrames.current.forEach(cancelAnimationFrame);countFrames.current=[];}
- useEffect(()=>()=>cancelCount(),[]);
+ useEffect(()=>()=>{searchAbort.current?.abort();cancelCount();},[]);
  async function readCount(f:UnifiedFilters,request:number){
   if(request!==latestRequest.current)return;
   countAbort.current?.abort();const controller=new AbortController();countAbort.current=controller;setCountFailed(false);
@@ -148,7 +152,7 @@ function UnifiedSearchPage(){
   venuesRequest.current=pending;return pending;
  }
  async function load(f:UnifiedFilters,more?:string){
-  const request=++latestRequest.current;cancelCount();setCountFailed(false);setBusy(true);setError('');
+  const request=++latestRequest.current;searchAbort.current?.abort();const controller=new AbortController();searchAbort.current=controller;cancelCount();setCountFailed(false);setBusy(true);setError('');
   if(!more){
    setCursor(null);setTotal(null);setCountInfo(undefined);sourceStateRef.current=undefined;setSourceState(undefined);
    setInsight({exact:true});setIdentifierFallback(undefined);dispatchResults({type:'reset'});
@@ -158,8 +162,8 @@ function UnifiedSearchPage(){
    const params=requestParams(f,venueNumbers);
    if(more)params.set('cursor',more);
    params.set('totals','defer');
-   const r=await api('/api/search/unified?'+params);
-   if(request!==latestRequest.current)return;
+   const r=await api('/api/search/unified?'+params,'GET',undefined,controller.signal);
+   if(request!==latestRequest.current||controller.signal.aborted)return;
    const fallback=parseIdentifierFallback(r.identifier_fallback);
    const prevSourceState=more?sourceStateRef.current:undefined;
    const nextSourceState=mergeSourceState(prevSourceState,{sources:r.sources,notes:r.source_notes,partial:r.partial},Boolean(more));
@@ -177,9 +181,9 @@ function UnifiedSearchPage(){
     if(prevSourceState?.unavailable.length&&!nextSourceState.unavailable.length)queueCount(f,request);
    }
   }catch(e){
-   if(request===latestRequest.current){setError((e as Error).message);setCountFailed(true);}
+   if(request===latestRequest.current&&!controller.signal.aborted){setError((e as Error).message);setCountFailed(true);}
   }finally{
-   if(request===latestRequest.current)setBusy(false);
+   if(request===latestRequest.current&&!controller.signal.aborted)setBusy(false);
   }
  }
  // Source counts stay stable across filter changes and load independently.
@@ -212,7 +216,7 @@ function UnifiedSearchPage(){
  useEffect(()=>{
   void overview();
   if(!detail&&!restore(initial)){history.replaceState({},'',searchHref(initial));void load(initial);}
-  const timer=setInterval(()=>void overview(),60000);
+  const timer=setInterval(()=>{if(!document.hidden&&!detailRef.current)void overview();},60000);
   const pop=()=>{
    const number=window.location.pathname.match(/^\/papers\/(\d+)/)?.[1]||null;setDetail(number);
    if(!number){const next=filtersFromSearch(location.search,storedPageSize());next.limit=normalizePageSize(next.limit);next.venue_tags=selectedVenueFamilies(next.venue_tags).map(f=>f.key).join(',');setFilters(next);setApplied(next);setVenueText(next.venue);void load(next);}
@@ -278,7 +282,7 @@ function UnifiedSearchPage(){
  },[versions]);
  const citationFetcher=useCallback((path:string)=>fetchPaper(path),[fetchPaper]);
  const downloadFetcher=useCallback((path:string,method='GET',data?:unknown)=>fetchPaper(path,method,data,true),[fetchPaper]);
- if(detail)return <><PaperDetail number={detail} back={back} initialQuery={applied.q} onSearch={searchFromPaper}/><SelectionCopy/></>;
+ if(detail)return <><React.Suspense fallback={null}><PaperDetail number={detail} back={back} initialQuery={applied.q} onSearch={searchFromPaper}/></React.Suspense><SelectionCopy/></>;
 
  const choices=venues.filter(v=>(!filters.kind||v.kind===filters.kind)&&(!venueText||(v.number+' '+v.title).toLowerCase().includes(venueText.toLowerCase()))).slice(0,80);
  const firstYear=ieee?1800:cnki?1950:1991,latestYear=Math.min(2200,Math.max(new Date().getFullYear(),index?.year_range?.max||0,Number(filters.year_from)||0,Number(filters.year_to)||0));
@@ -404,7 +408,7 @@ function UnifiedSearchPage(){
        <CnkiNativeBadges paper={p} onTopicClick={topic=>applySearch({...filters,sources:'cnki',special_topic:topic})}/>
        <CnkiTrackBadges tiers={p.institution_tiers} tracks={p.ic_tracks} filters={applied}
         onApply={patch=>{applySearch({...applied,...patch},applied.venue);keepFocus();}}/>
-       {applied.field==='body'&&p.passages?.length?<PassageHits key={applied.q+'|'+applied.terms} paper={p} query={applied.q} terms={applied.terms} remember={remember}/>:<AbstractPreview number={p.paper_id} preview={p.abstract||''} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>}
+       {applied.field==='body'&&p.passages?.length?<PassageHits key={applied.q+'|'+applied.terms} paper={p} query={applied.q} terms={applied.terms} remember={remember}/>:<AbstractPreview number={p.paper_id} preview={snippetPreview(p.abstract)} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>}
        <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+p.title} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title}/>
         {(p.has_document||p.resources?.reading_ready||p.has_fulltext)&&<a className="button resource-shortcut" href={'/cnki/papers/'+p.paper_id+'#reader'} onClick={remember}><Icon name="file"/>{t('阅读全文')}</a>}
         {cnkiPdfReady(p)&&<a className="button resource-shortcut" href={'/api/cnki/papers/'+p.paper_id+'/pdf/reader'} target="_blank" rel="noopener noreferrer"><Icon name="file"/>{t('PDF ↗')}</a>}
@@ -419,7 +423,7 @@ function UnifiedSearchPage(){
        <a className="paper-title" data-copy-content="title" href={'/arxiv/papers/'+p.paper_id+(String(href)?'?'+href:'')} onClick={remember}><ScientificTitle value={p.title} fallback={t('未提供标题')}/></a>
        <p className="authors">{decodeTexAccents(p.authors_raw||'')}</p>
        <div className="paper-source"><SourceBadge source="arxiv"/>{p.position&&<span className="paper-position">#{p.position}</span>}<time className="paper-year" dateTime={p.submitted_at||undefined} title={t('首次投稿日期（UTC+8）')}>{arxivDate(p.submitted_at,t('日期未提供'))}</time><div className="publication-line arxiv-categories">{(p.categories||[]).map(code=><button type="button" className={'arxiv-category-tag'+(appliedArxiv&&selectedArxivCategories(applied.category).includes(code)?' is-active':'')} key={code} title={arxivCategoryName(code)} aria-label={t('按分类筛选：{name}',{name:arxivCategoryLabel(code)})} onClick={()=>applySearch({...applied,category:toggleArxivCategory(applied.category,code)},applied.venue)}>{code}</button>)}</div></div>
-       <AbstractPreview number={p.paper_id} preview={p.abstract||''} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>
+       <AbstractPreview number={p.paper_id} preview={snippetPreview(p.abstract)} fetcher={async()=>({paper:{record:{abstract:p.abstract}}})}/>
        <div className="paper-meta"><button type="button" className="citation-trigger" aria-label={t('获取引用格式：')+(p.title||p.arxiv_id)} onClick={()=>setCitationKeys([row.number])}><Icon name="quote"/>{t('引用')}</button><FavoriteButton target={favoriteTarget(row)} title={p.title||p.arxiv_id}/><code className="paper-number" title={t('论文编号')}>{p.arxiv_id}</code></div>
       </div>
      </article>;})}</div>}

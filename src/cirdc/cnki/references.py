@@ -8,6 +8,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -147,7 +148,8 @@ def _immutable(path, body):
 
 
 def ingest(store, paper_id, items, *, state=None, source='fulltext_extract', expected_total=None,
-           source_presence='unknown', empty_reason=None, error=None, version=None):
+           source_presence='unknown', empty_reason=None, error=None, version=None,
+           linker=None, mirror=True):
     """Publish one source observation; never mutate an existing version."""
     paper = store.paper(paper_id=paper_id)
     if not paper:
@@ -162,8 +164,11 @@ def ingest(store, paper_id, items, *, state=None, source='fulltext_extract', exp
         _state(store, paper_id, 'fetching', source=source, source_presence=source_presence)
         linked = []
         if normalized:
-            with ReferenceLinker(store.config) as linker:
+            if linker is not None:
                 linked = [linker.link(item) for item in normalized]
+            else:
+                with ReferenceLinker(store.config) as own_linker:
+                    linked = [own_linker.link(item) for item in normalized]
         content = dict(schema_version=1, paper_id=paper_id, cnki_id=paper['cnki_id'],
                        db_code=paper['db_code'], source=source, state=state, total=len(linked),
                        expected_total=expected_total, source_presence='present' if linked else source_presence,
@@ -190,11 +195,19 @@ def ingest(store, paper_id, items, *, state=None, source='fulltext_extract', exp
                 store.query('INSERT INTO cnki_reference_snapshots(paper_id,version,source,state,total,expected_total,fetched_at,digest,path) '
                             'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
                             (paper_id, version, source, state, len(linked), expected_total, body['fetched_at'], digest, relative))
-                for item in linked:
-                    store.query('INSERT INTO cnki_references(paper_id,version,ordinal,target_kind,target_id,ref_doi,ref_arxiv_id,ref_cnki_key,data) '
-                                'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
-                                (paper_id, version, item['order'], item['target_kind'], item['target_id'], item['doi'],
-                                 item['arxiv_id'], item['cnki_key'], encode(item)))
+                ref_sql = ('INSERT INTO cnki_references(paper_id,version,ordinal,target_kind,target_id,ref_doi,ref_arxiv_id,ref_cnki_key,data) '
+                           'VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)')
+                ref_rows = [
+                    (paper_id, version, item['order'], item['target_kind'], item['target_id'], item['doi'],
+                     item['arxiv_id'], item['cnki_key'], encode(item))
+                    for item in linked
+                ]
+                if ref_rows:
+                    if hasattr(store, 'many'):
+                        store.many(ref_sql, ref_rows)
+                    else:
+                        for row_params in ref_rows:
+                            store.query(ref_sql, row_params)
         return _state(store, paper_id, state, source=source, version=version, total=len(linked),
                       expected_total=expected_total, source_presence=content['source_presence'], empty_reason=empty_reason)
     except Exception as exc:
@@ -203,7 +216,8 @@ def ingest(store, paper_id, items, *, state=None, source='fulltext_extract', exp
         _state(store, paper_id, 'failed', source=source if isinstance(source, str) and source in SOURCES else 'manual', error=code)
         raise
     finally:
-        index.mirror_references(store, [paper_id])
+        if mirror:
+            index.mirror_references(store, [paper_id])
 
 
 def read(store, paper_id, *, offset=0, limit=50, version=None, order=None):
@@ -267,17 +281,26 @@ def link_references(store, paper_id=None):
     else:
         selected = store.query('SELECT * FROM cnki_reference_state WHERE version IS NOT NULL ORDER BY paper_id')
     results = []
-    for current in selected:
-        if not current['version']:
-            continue
-        _, body = _snapshot(store, current['paper_id'], current['version'])
-        result = ingest(store, current['paper_id'], body['items'], source=body['source'], state=body['state'],
-                        expected_total=body['expected_total'], source_presence=body['source_presence'],
-                        empty_reason=body['empty_reason'])
-        if current['state'] in FAILURES:
-            result = _state(store, current['paper_id'], current['state'], source=current['source'],
-                            source_presence=current['source_presence'], empty_reason=current['empty_reason'],
-                            error=current['error'], checked_at=current['checked_at'])
-            index.mirror_references(store, [current['paper_id']])
-        results.append(result)
+    touched = []
+    linker = None
+    with ExitStack() as stack:
+        try:
+            for current in selected:
+                if not current['version']:
+                    continue
+                _, body = _snapshot(store, current['paper_id'], current['version'])
+                if body['items'] and linker is None:
+                    linker = stack.enter_context(ReferenceLinker(store.config))
+                touched.append(current['paper_id'])
+                result = ingest(store, current['paper_id'], body['items'], source=body['source'], state=body['state'],
+                                expected_total=body['expected_total'], source_presence=body['source_presence'],
+                                empty_reason=body['empty_reason'], linker=linker, mirror=False)
+                if current['state'] in FAILURES:
+                    result = _state(store, current['paper_id'], current['state'], source=current['source'],
+                                    source_presence=current['source_presence'], empty_reason=current['empty_reason'],
+                                    error=current['error'], checked_at=current['checked_at'])
+                results.append(result)
+        finally:
+            if touched:
+                index.mirror_references(store, touched)
     return {'status': 'complete', 'processed': len(results), 'references': results}

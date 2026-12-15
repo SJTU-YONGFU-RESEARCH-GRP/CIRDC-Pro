@@ -16,6 +16,7 @@ class Store:
         import pymysql
         self.config = config
         self._schema_report = None
+        self._optional_schemas = {}
         self._initializing = False
         if not config.mysql.get('user'):
             raise RuntimeError('Database is not configured; run the local database initialization tool')
@@ -39,6 +40,7 @@ class Store:
             self.require_schema()
         if command in ('CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME'):
             self._schema_report = None
+            self._optional_schemas = {}
         with self.db.cursor() as cursor:
             cursor.execute(sql, params)
             return cursor.fetchall()
@@ -185,13 +187,21 @@ class Store:
         return out
 
     def update_document(self, record, states):
-        self.upsert_records([record])
-        current = self.paper(record['articleNumber'])['record']
-        a, k = field_states(current)
-        self.execute('UPDATE papers SET abstract_state=%s,keywords_state=%s WHERE number=%s',
-                     (a if a == 'complete' else states['abstract'],
-                      k if k == 'complete' else states['keywords'], record['articleNumber']))
-        self.index_changed([record['articleNumber']])
+        normalized = normalize(record)
+        number = normalized['articleNumber']
+        rows = self.execute('SELECT data FROM papers WHERE number=%s', (number,))
+        old_data = json.loads(rows[0]['data']) if rows else {}
+        combined = merge(old_data, normalized)
+        a, k = field_states(combined)
+        abstract_state = a if a == 'complete' else states['abstract']
+        keywords_state = k if k == 'complete' else states['keywords']
+        self.execute(
+            'INSERT INTO papers(number,data,abstract_state,keywords_state) VALUES (%s,%s,%s,%s) '
+            'ON DUPLICATE KEY UPDATE data=VALUES(data),abstract_state=VALUES(abstract_state),'
+            'keywords_state=VALUES(keywords_state)',
+            (number, json.dumps(combined, ensure_ascii=False), abstract_state, keywords_state),
+        )
+        self.index_changed([number])
 
     def create_run(self, params):
         run_id = uuid.uuid4().hex

@@ -464,3 +464,78 @@ def test_blocked_reference_patch_is_partial_and_retains_existing(library, tmp_pa
         assert references.read(view, 1)['items'][0]['text'] == 'Existing'
     finally:
         view.close()
+
+
+def test_linker_caches_paper_aliases_and_batch_links_and_mirrors(store, monkeypatch):
+    with ReferenceLinker(store.config) as linker:
+        trace = []
+        linker.sources['cnki']['db'].set_trace_callback(trace.append)
+        item = normalize_reference(dict(text='Thesis 1025002.nh'), 1)
+        assert linker.link(item)['target_url'] == '/cnki/papers/2'
+        assert not any('sqlite_master' in sql for sql in trace)
+
+    write(store, [{'text': 'Ref A', 'doi': IEEE_DOI}])
+    with shards.writer_lock(store.config):
+        references.ingest(store, 2, [{'text': 'Ref B', 'arxiv_id': '2403.01234'}])
+        references.ingest(store, 2, None, state='blocked', error='source_blocked')
+
+    linker_inits = []
+    real_linker = references.ReferenceLinker
+
+    class TrackedLinker(real_linker):
+        def __init__(self, config):
+            linker_inits.append(True)
+            super().__init__(config)
+
+    mirrors = []
+    many_calls = []
+    real_many = store.many
+
+    def tracked_many(sql, params):
+        many_calls.append((sql, len(params)))
+        return real_many(sql, params)
+
+    monkeypatch.setattr(references, 'ReferenceLinker', TrackedLinker)
+    monkeypatch.setattr(index, 'mirror_references', lambda s, ids=None: mirrors.append(list(ids or [])))
+    monkeypatch.setattr(store, 'many', tracked_many)
+
+    outcome = references.link_references(store)
+    assert outcome['processed'] == 2
+    assert len(linker_inits) == 1
+    assert mirrors == [[1, 2]]
+    assert references.status(store, 2)['state'] == 'blocked'
+
+    many_calls.clear()
+    with shards.writer_lock(store.config):
+        references.ingest(store, 1, [{'text': 'Batched 1'}, {'text': 'Batched 2'}])
+    assert any(sql.startswith('INSERT INTO cnki_references') and count == 2 for sql, count in many_calls)
+
+
+def test_cnki_export_selects_explicit_columns(tmp_path):
+    from cirdc.cnki import export
+    from contextlib import nullcontext
+
+    queries = []
+
+    class FakeStore:
+        config = {'raw_root': str(tmp_path / 'data'), 'database_id': 'db-1', 'batch_size': 10}
+
+        def transaction(self):
+            return nullcontext()
+
+        def query(self, sql, params=()):
+            queries.append(sql)
+            if sql.startswith('SELECT ') and params[0] == 0:
+                return [{'id': 1, 'document': json.dumps({'cnki_id': 'C1', 'title': 'T'}), 'deleted': 0}]
+            return []
+
+        def checkpoint(self, job_id, checkpoint, count=0):
+            pass
+
+        def set_state(self, name, value):
+            pass
+
+    manifest = export.publish(FakeStore(), 'job-1')
+    assert manifest['records'] == 1
+    selects = [sql for sql in queries if sql.startswith('SELECT ')]
+    assert selects and all('SELECT id,document,deleted FROM papers' in sql for sql in selects)

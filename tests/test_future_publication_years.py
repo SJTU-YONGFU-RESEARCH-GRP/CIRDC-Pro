@@ -89,7 +89,7 @@ def test_future_year_access_rejection_stays_blocked(tmp_path, monkeypatch, statu
     with pytest.raises(UpstreamError) as error:
         provider.publication_year('Conferences', 2027)
     assert error.value.code == 'access_restricted'
-    assert session.request.call_count == 3
+    assert session.request.call_count == 1
 
 
 def test_future_year_html_challenge_is_not_absence(tmp_path, monkeypatch):

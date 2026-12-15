@@ -254,6 +254,34 @@ class Catalog:
             "year_range": {"min": 1991, "max": datetime.now(timezone.utc).year},
         }
 
+    @staticmethod
+    def offset_cursor(
+        query,
+        offset,
+        *,
+        field="all",
+        sort="relevance",
+        view="",
+        k="20",
+        terms="expand",
+        category="",
+        year_from="",
+        year_to="",
+    ):
+        """Encode a signed offset cursor matching search() without running a probe query."""
+        categories = sorted({code.strip().lower() for code in category.split(",")}) if category else []
+        if len(categories) > 1:
+            category = ",".join(categories)
+        low = int(year_from) if year_from else None
+        high = int(year_to) if year_to else None
+        top = int(k or 20)
+        if view == "top":
+            sort = "relevance"
+        signature = hashlib.sha256(
+            json.dumps([query, field, sort, view, top, terms, category, low, high]).encode()
+        ).hexdigest()
+        return base64.urlsafe_b64encode(json.dumps({"q": signature, "offset": int(offset)}).encode("utf-8")).decode("ascii")
+
     def search(
         self,
         query,

@@ -48,3 +48,23 @@ def test_public_text_compression_excludes_resources_range_and_account_routes():
         assert ranged.status_code == 206 and 'content-range' in ranged.headers
         assert 'content-encoding' not in ranged.headers
         assert not client.head('/api/resources/local-library/1/pdf', headers={'Accept-Encoding': 'gzip'}).content
+
+
+def test_public_text_compression_covers_unified_search_and_catalog_routes_only():
+    body = b'catalog json payload ' * 200
+    def content(request):
+        return Response(body, media_type='application/json')
+    compressible = ['/api/search/unified', '/api/arxiv/papers', '/api/cnki/papers', '/api/cnki/overview',
+                    '/api/papers/12345', '/api/cnki/papers/42/document', '/api/authors', '/api/agent/v1/search/unified']
+    excluded = ['/api/cnki/papers/42/pdf/reader', '/api/cnki/papers/42/pdf', '/api/auth/session', '/api/admin/runs']
+    app = Starlette(routes=[Route(p, content, methods=['GET']) for p in compressible + excluded])
+    app.add_middleware(PublicTextCompression)
+    with TestClient(app) as client:
+        for path in compressible:
+            res = client.get(path, headers={'Accept-Encoding': 'gzip'})
+            assert res.content == body
+            assert res.headers.get('content-encoding') == 'gzip', path
+        for path in excluded:
+            res = client.get(path, headers={'Accept-Encoding': 'gzip'})
+            assert res.content == body
+            assert 'content-encoding' not in res.headers, path

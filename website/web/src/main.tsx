@@ -5,16 +5,16 @@ import './personal.css';
 import {t,useLanguage} from './i18n';
 import {api,setCsrf} from './api';
 import AppHeader from './AppHeader';
-import AdminPage from './AdminPage';
 import ReaderPage from './ReaderPage';
 import {configuredSources} from './unifiedSearch';
 import {Login,PasswordForm,Register} from './AuthPages';
 import {returnPath,setAccount,signInHref} from './account';
 import {forgetFavorites} from './favorites';
-import {AuthorProfile} from './AuthorProfile';
 import {agentAccessEntry} from './agentAccessEntry';
 import type {User} from './types';
 
+const AdminPage=lazy(()=>import('./AdminPage'));
+const AuthorProfile=lazy(()=>import('./AuthorProfile').then(module=>({default:module.AuthorProfile})));
 const AgentAccess=lazy(()=>import('./AgentAccessPage'));
 const AccountPage=lazy(()=>import('./AccountPage'));
 const FavoritesPage=lazy(()=>import('./FavoritesPage'));
@@ -63,10 +63,10 @@ function App(){
   <a className="skip-link" href="#main">{t('跳到主要内容')}</a>
   <AppHeader mode={mode} user={user} publicReader={publicReader} registration={registration} agentOpen={agentOpen} onAgentAccess={openAgentAccess} onPassword={()=>setChange(true)} onLogout={()=>void logout()}/>
   {error&&<div className="global-error" role="alert"><span>{t(error)}</span><button type="button" className="ghost" onClick={()=>setError('')}>{t('关闭')}</button></div>}
-  {!publicReader&&!user?(path==='/register'&&registration?<Register onLogin={signedIn} next={next}/>:<Login mode={mode} registration={registration} next={next} onLogin={signedIn}/>):user&&(user.must_change||change)?<PasswordForm forced={!!user.must_change} done={()=>{setChange(false);setUser(null);void session();}} cancel={()=>setChange(false)}/>:mode==='admin'?<AdminPage current={user?.username}/>
+  {!publicReader&&!user?(path==='/register'&&registration?<Register onLogin={signedIn} next={next}/>:<Login mode={mode} registration={registration} next={next} onLogin={signedIn}/>):user&&(user.must_change||change)?<PasswordForm forced={!!user.must_change} done={()=>{setChange(false);setUser(null);void session();}} cancel={()=>setChange(false)}/>:mode==='admin'?<Suspense fallback={null}><AdminPage current={user?.username}/></Suspense>
    :path==='/login'&&!user?<Login mode={mode} publicReader registration={registration} next={next} onLogin={signedIn}/>:path==='/register'&&registration&&!user?<Register onLogin={signedIn} next={next}/>
    :path==='/account'&&user?<Suspense fallback={null}><AccountPage onPassword={()=>setChange(true)} onLogout={()=>void logout()}/></Suspense>:path==='/favorites'&&user?<Suspense fallback={null}><FavoritesPage/></Suspense>
-   :profileRoute?<AuthorProfile source={profileRoute[1]} authorId={profileRoute[2]} fetcher={api}/>:<Reader/>}
+   :profileRoute?<Suspense fallback={null}><AuthorProfile source={profileRoute[1]} authorId={profileRoute[2]} fetcher={api}/></Suspense>:<Reader/>}
   <footer className="app-footer"><span>{t('CIRDC Pro ')}</span><span aria-hidden="true">·</span><span>{t(configuredSources().includes('cnki')?'IEEE、arXiv 与知网硕博论文元数据与阅读资源':'IEEE 与 arXiv 论文元数据与阅读资源')}</span>{mode==='reader'&&<><span aria-hidden="true">·</span><button type="button" aria-haspopup="dialog" aria-controls="agent-access-dialog" aria-expanded={agentOpen} onClick={event=>openAgentAccess(event.currentTarget)}>{t('AI 接入')}</button></>}</footer>
   {agentOpen&&<Suspense fallback={null}><AgentAccess onClose={closeAgentAccess} returnFocus={agentOpener.current}/></Suspense>}
  </>;

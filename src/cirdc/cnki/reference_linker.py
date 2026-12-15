@@ -208,7 +208,12 @@ class ReferenceLinker:
             for entry in db.execute(f'PRAGMA index_list({table})') if not entry['partial']
             for first in db.execute('SELECT name,coll FROM pragma_index_xinfo(?) WHERE seqno=0', (entry['name'],))
         )
-        return dict(db=db, sql=sql, condition=condition, expr=expr, fts_table=fts_table, doi_indexed=doi_indexed)
+        has_paper_aliases = (
+            kind == 'cnki'
+            and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_aliases'").fetchone() is not None
+        )
+        return dict(db=db, sql=sql, condition=condition, expr=expr, fts_table=fts_table,
+                    doi_indexed=doi_indexed, has_paper_aliases=has_paper_aliases)
 
     @staticmethod
     def _rows(source, where, params):
@@ -276,9 +281,8 @@ class ReferenceLinker:
             source = self.sources['cnki']
             key = item['cnki_key']
             where = 'lower(' + source['expr']['kns_filename'] + ')=?'
-            names = {row[0] for row in source['db'].execute("SELECT name FROM sqlite_master WHERE type='table'")}
             params = [key]
-            if 'paper_aliases' in names:
+            if source['has_paper_aliases']:
                 where = '(' + where + " OR d.id IN (SELECT paper_id FROM paper_aliases WHERE alias_kind IN ('kns_filename','doi_slug') AND alias_value=?))"
                 params.append(key)
             rows = self._rows(source, where, params)
