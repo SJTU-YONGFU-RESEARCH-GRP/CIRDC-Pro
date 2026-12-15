@@ -129,7 +129,7 @@ def fetch_output(pdf_path, destination, config, *, session=None, clock=time.mono
                 with pdf_path.open("rb") as stream, request("PUT", upload["url"], headers=upload.get("headers"), data=stream):
                     pass
                 uploaded = True
-            elif state not in {"waiting-file", "pending", "running", "completed"}:
+            elif state not in {"waiting-file", "queued", "pending", "running", "completed"}:
                 raise MinerUError("unknown_mineru_state")
             if clock() >= deadline:
                 raise MinerUError("mineru_poll_timeout")

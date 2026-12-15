@@ -652,6 +652,9 @@ def test_mineru_failed_and_timeout_do_not_report_ready(tmp_path):
     ticks = iter([0, 0, 0, 901])
     with pytest.raises(mineru.MinerUError, match="timeout"):
         mineru.fetch_output(pdf, tmp_path / "out", {"endpoint": "https://mineru.example"}, session=TaskSession(state="running"), clock=lambda: next(ticks), sleep=lambda _: None)
+    queued_ticks = iter([0, 0, 0, 901])
+    with pytest.raises(mineru.MinerUError, match="timeout"):
+        mineru.fetch_output(pdf, tmp_path / "out", {"endpoint": "https://mineru.example"}, session=TaskSession(state="queued"), clock=lambda: next(queued_ticks), sleep=lambda _: None)
 
 
 def test_current_structured_content_and_markdown_import(tmp_path):
