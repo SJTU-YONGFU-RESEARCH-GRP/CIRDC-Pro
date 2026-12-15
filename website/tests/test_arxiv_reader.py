@@ -277,3 +277,108 @@ def test_search_route_only_hydrates_dates_when_requested():
         assert "submitted_at" not in client.get("/api/arxiv/papers").json()["items"][0]
         assert client.get("/api/arxiv/papers?include_dates=1").json()["items"][0]["submitted_at"].startswith("2026-11-10")
         assert client.get("/api/arxiv/papers?include_dates=bad").status_code == 422
+
+
+def test_papers_by_ids_batches_versions_and_skips_empty():
+    from contextlib import nullcontext
+
+    queries = []
+
+    class Cursor:
+        def execute(self, sql, values):
+            queries.append((sql, list(values)))
+
+        def fetchall(self):
+            return [
+                {"id": 7, "arxiv_id": "2402.08954", "title": "Two versions", "deleted": 0, "version": 1, "version_date": "2024-02-01"},
+                {"id": 7, "arxiv_id": "2402.08954", "title": "Two versions", "deleted": 0, "version": 2, "version_date": "2024-02-05"},
+                {"id": 8, "arxiv_id": "hep-th/9901001", "title": "No versions", "deleted": 0, "version": None, "version_date": None},
+            ]
+
+    c = object.__new__(Catalog)
+    c.connection = lambda: nullcontext(Cursor())
+    got = c.papers_by_ids(["7", "8", "7", "bad"])
+    assert len(queries) == 1
+    assert "WHERE p.id IN (%s,%s)" in queries[0][0]
+    assert queries[0][1] == [7, 8]
+    assert set(got) == {"7", "8"}
+    assert got["7"]["versions"] == [
+        {"version": 1, "version_date": "2024-02-01"},
+        {"version": 2, "version_date": "2024-02-05"},
+    ]
+    assert got["8"]["versions"] == []
+    c.connection = lambda: pytest.fail("Empty or invalid id lists must not query MySQL")
+    assert c.papers_by_ids([]) == {}
+    assert c.papers_by_ids(["not-numeric"]) == {}
+
+
+def test_connection_caches_arxiv_identity_within_ttl_and_never_caches_failures(monkeypatch):
+    import cirdc.web.arxiv as arxiv_mod
+
+    now = [1000.0]
+    monkeypatch.setattr(arxiv_mod.time, "monotonic", lambda: now[0])
+    with arxiv_mod._IDENTITY_LOCK:
+        arxiv_mod._IDENTITY_CACHE.clear()
+
+    identity_row = [{"application": "cirdc-arxiv", "instance_id": "db-a", "schema_version": 1}]
+    executed = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, args=None):
+            executed.append(sql)
+
+        def fetchone(self):
+            return identity_row[0]
+
+    class FakeConn:
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(arxiv_mod.pymysql, "connect", lambda **kw: FakeConn())
+
+    c1 = object.__new__(Catalog)
+    c1.config = {"mysql": {"host": "db.local", "port": 3306, "database": "arxiv_a", "user": "r"}, "database_id": "db-a"}
+    c2 = object.__new__(Catalog)
+    c2.config = {"mysql": {"host": "db.local", "port": 3306, "database": "arxiv_b", "user": "r"}, "database_id": "db-a"}
+
+    # First connection verifies identity; second within 60s reuses TTL cache but still sets READ ONLY.
+    with c1.connection():
+        pass
+    assert sum("arxiv_identity" in s for s in executed) == 1
+    assert executed.count("SET TRANSACTION READ ONLY") == 1
+
+    now[0] += 30.0
+    with c1.connection():
+        pass
+    assert sum("arxiv_identity" in s for s in executed) == 1
+    assert executed.count("SET TRANSACTION READ ONLY") == 2
+
+    # Different target database has a distinct cache key and verifies identity.
+    with c2.connection():
+        pass
+    assert sum("arxiv_identity" in s for s in executed) == 2
+
+    # After 60s TTL expires, c1 re-verifies identity; a mismatch raises and is NOT cached.
+    now[0] += 35.0
+    identity_row[0] = {"application": "cirdc-arxiv", "instance_id": "wrong", "schema_version": 1}
+    with pytest.raises(RuntimeError, match="arxiv_identity_mismatch"):
+        with c1.connection():
+            pass
+    assert sum("arxiv_identity" in s for s in executed) == 3
+
+    # Failure was not cached: once identity matches again, next connection immediately checks and succeeds.
+    identity_row[0] = {"application": "cirdc-arxiv", "instance_id": "db-a", "schema_version": 1}
+    with c1.connection():
+        pass
+    assert sum("arxiv_identity" in s for s in executed) == 4
+    with arxiv_mod._IDENTITY_LOCK:
+        arxiv_mod._IDENTITY_CACHE.clear()

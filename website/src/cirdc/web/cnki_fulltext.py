@@ -410,10 +410,28 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
         columns = {row["name"] for row in db.execute("PRAGMA table_info(documents)")}
         where, values = catalog._search_filters(columns, **filters, indexed=indexed,
                                                 resource_projection_state=proj_mode)
-        metric = _native_column(columns, METRIC_SORTS[sort]) if sort in METRIC_SORTS else "NULL"
         db.execute("ATTACH DATABASE ? AS ft", (uri,))
+        if totals == "only":
+            rows = db.execute(
+                "SELECT p.paper_id, p.text "
+                "FROM ft.passage_search JOIN ft.passages p ON p.id=passage_search.rowid "
+                "JOIN ft.documents f ON f.paper_id=p.paper_id JOIN main.documents d ON d.id=f.paper_id AND d.cnki_id=f.cnki_id "
+                "WHERE passage_search MATCH ? AND " + " AND ".join(where),
+                (_fts_expression(groups), *values),
+            )
+            seen = set()
+            for row in rows:
+                pid = row["paper_id"]
+                if pid in seen:
+                    continue
+                if locate_passage_ranges(row["text"], groups):
+                    seen.add(pid)
+            result["total"] = len(seen)
+            return result
+        metric = _native_column(columns, METRIC_SORTS[sort]) if sort in METRIC_SORTS else "NULL"
         # FTS5 rank must be read per hit. SQLite disallows MIN(bm25(...)) in grouped queries.
-        rows = db.execute(f"""SELECT p.*, f.render_version AS version, d.degree_year, rank AS score, {metric} AS metric
+        rows = db.execute(f"""SELECT p.paper_id, p.ordinal, p.kind, p.section, p.section_id, p.text,
+            f.render_version AS version, d.degree_year, rank AS score, {metric} AS metric
             FROM ft.passage_search JOIN ft.passages p ON p.id=passage_search.rowid
             JOIN ft.documents f ON f.paper_id=p.paper_id JOIN main.documents d ON d.id=f.paper_id AND d.cnki_id=f.cnki_id
             WHERE passage_search MATCH ? AND """ + " AND ".join(where), (_fts_expression(groups), *values))
@@ -430,14 +448,12 @@ def search_body(catalog, query, *, limit, offset, signature, sort, view, top, te
             # Every verified hit covers all groups. Prefer non-heading leaves, then document order.
             key = (row["kind"] == "heading", row["ordinal"])
             hits = paper["hits"]
-            if totals != "only" and (len(hits) < 3 or key < hits[-1][0]):
+            if len(hits) < 3 or key < hits[-1][0]:
                 hits.append((key, _hit(row, ranges)))
                 hits.sort(key=lambda entry: entry[0])
                 del hits[3:]
         if totals != "defer":
             result["total"] = len(papers)
-        if totals == "only":
-            return result
         def order(paper):
             year_order = (-paper["year"], -paper["id"])
             if sort == "relevance" or view == "top":

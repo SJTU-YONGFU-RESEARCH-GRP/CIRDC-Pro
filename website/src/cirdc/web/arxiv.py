@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -113,11 +114,27 @@ def with_tex_spellings(groups, query):
     return groups
 
 
+_IDENTITY_TTL = 60.0
+_IDENTITY_CACHE = {}
+_IDENTITY_LOCK = threading.Lock()
+
+
 class Catalog:
     def __init__(self, profile):
         self.config = json.loads(Path(profile).read_text())
         if self.config["mysql"]["database"] == "cirdc":
             raise ValueError("arxiv_database_required")
+
+    def _identity_cache_key(self):
+        mysql = self.config["mysql"]
+        return (
+            mysql.get("host"),
+            mysql.get("port"),
+            mysql.get("unix_socket"),
+            mysql.get("database"),
+            mysql.get("user"),
+            self.config.get("database_id"),
+        )
 
     @contextmanager
     def connection(self):
@@ -135,15 +152,28 @@ class Catalog:
             db.cursor() as cur,
         ):
             cur.execute("SET TRANSACTION READ ONLY")
-            cur.execute("SELECT application,instance_id,schema_version FROM arxiv_identity WHERE singleton=1")
-            identity = cur.fetchone()
-            if (
-                not identity
-                or identity["application"] != "cirdc-arxiv"
-                or identity["instance_id"] != self.config["database_id"]
-                or identity["schema_version"] != 1
-            ):
-                raise RuntimeError("arxiv_identity_mismatch")
+            cache_key = self._identity_cache_key()
+            now = time.monotonic()
+            with _IDENTITY_LOCK:
+                verified_until = _IDENTITY_CACHE.get(cache_key, 0.0)
+            if now >= verified_until:
+                cur.execute("SELECT application,instance_id,schema_version FROM arxiv_identity WHERE singleton=1")
+                identity = cur.fetchone()
+                if (
+                    not identity
+                    or identity["application"] != "cirdc-arxiv"
+                    or identity["instance_id"] != self.config["database_id"]
+                    or identity["schema_version"] != 1
+                ):
+                    with _IDENTITY_LOCK:
+                        _IDENTITY_CACHE.pop(cache_key, None)
+                    raise RuntimeError("arxiv_identity_mismatch")
+                with _IDENTITY_LOCK:
+                    if len(_IDENTITY_CACHE) >= 256:
+                        for key, expiry in list(_IDENTITY_CACHE.items()):
+                            if expiry <= now:
+                                _IDENTITY_CACHE.pop(key, None)
+                    _IDENTITY_CACHE[cache_key] = now + _IDENTITY_TTL
             yield cur
 
     def paper(self, paper_id=None, arxiv_id=None):
@@ -179,6 +209,41 @@ class Catalog:
             }
             row["source"] = "arxiv"
             return row
+
+    def papers_by_ids(self, paper_ids):
+        """Batch-read papers and their observed versions by numeric paper_id."""
+        ids = [int(pid) for pid in dict.fromkeys(str(p) for p in paper_ids) if re.fullmatch(r"[0-9]{1,64}", pid)]
+        if not ids:
+            return {}
+        result = {}
+        with self.connection() as cur:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ",".join("%s" for _ in chunk)
+                cur.execute(
+                    "SELECT p.id,p.arxiv_id,p.title,p.deleted,v.version,v.version_date "
+                    "FROM papers p LEFT JOIN versions v ON v.paper_id=p.id "
+                    "WHERE p.id IN (" + placeholders + ") ORDER BY p.id,v.version",
+                    chunk,
+                )
+                for row in cur.fetchall():
+                    pid = str(row["id"])
+                    item = result.get(pid)
+                    if item is None:
+                        item = {
+                            "paper_id": pid,
+                            "arxiv_id": row["arxiv_id"],
+                            "title": row["title"],
+                            "deleted": row.get("deleted"),
+                            "versions": [],
+                            "source": "arxiv",
+                        }
+                        result[pid] = item
+                    if row.get("version") is not None:
+                        item["versions"].append(
+                            {"version": row["version"], "version_date": row.get("version_date")}
+                        )
+        return result
 
     def with_submission_dates(self, items):
         """Hydrate only the requested page from normalized metadata, then v1 history."""
