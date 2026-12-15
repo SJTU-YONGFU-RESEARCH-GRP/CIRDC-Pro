@@ -283,13 +283,17 @@ class Service:
                 rows = self.store.execute(
                     'SELECT p.number,p.data,t.kind FROM papers p JOIN paper_files f ON f.number=p.number '
                     'JOIN tasks t ON t.task_key=p.number AND t.run_id=%s AND t.kind IN (%s,%s) '
-                    "AND (t.status='done' OR (t.kind='early_access' AND JSON_EXTRACT(t.payload,'$.result.applied')=true)) "
+                    "AND (t.status='done' "
+                    "OR (t.kind='early_access' AND JSON_EXTRACT(t.payload,'$.result.applied')=true) "
+                    "OR (t.kind='enrich' AND p.abstract_state IN ('complete','no_data') AND p.keywords_state IN ('complete','no_data'))) "
                     'WHERE f.path=%s', (run_id, 'early_access', 'enrich', relative))
                 updates = {}
                 for row in rows:
                     value = json.loads(row['data'])
                     if row['kind'] == 'early_access':
                         value = normalize(value, basic_only=True)
+                    elif row['kind'] == 'enrich':
+                        value = {key: value[key] for key in ('articleNumber', 'abstract', 'keywords') if key in value}
                     updates[row['number']] = merge(updates.get(row['number'], {}), value)
                 if self.storage.remote:
                     self.store.stage_document_patch(run_id, relative, updates)
@@ -590,19 +594,23 @@ class Service:
             stats[label] = stats.get(label, 0) + amount
         stats['records_fetched'] = stats.get('records_fetched', 0) + len(rows)
 
-    def _enrich(self, run_id, payload, stats, document=None):
+    def _enrich(self, run_id, payload, stats, document=None, task_id=None):
         require_maintenance_scope(payload)
         paper = self.store.paper(payload['number'])
         if paper is None:
             raise ValueError('Selected paper is absent from the database')
         if (paper['abstract_state'] in ('complete', 'no_data')
                 and paper['keywords_state'] in ('complete', 'no_data')):
+            if task_id is not None:
+                self.store.task_state(task_id, 'done')
             return
         update, states = document if document is not None else self.provider.document(payload['number'])
         self.store.update_document(update, states)
         files = self.store.execute('SELECT path FROM paper_files WHERE number=%s', (payload['number'],))
         for file in files:
             self.store.mark_export_dirty(run_id, file['path'])
+        if task_id is not None:
+            self.store.task_state(task_id, 'done', commit=False)
         self.store.db.commit()
         if files:
             self._export_updates += 1
@@ -648,8 +656,9 @@ class Service:
                 elif kind == 'early_access':
                     self._refresh_early_access(run_id, payload, stats, record=value)
                 else:
-                    self._enrich(run_id, payload, stats, document=value)
-                self.store.task_state(task['id'], 'done')
+                    self._enrich(run_id, payload, stats, document=value, task_id=task['id'])
+                if kind != 'enrich':
+                    self.store.task_state(task['id'], 'done')
                 self.flush_exports(run_id, force=kind != 'enrich' and not params.get('refresh_existing'))
             except FutureYearPending as problem:
                 self.store.db.rollback()
@@ -800,8 +809,9 @@ class Service:
                         elif task['kind'] == 'early_access':
                             self._refresh_early_access(run_id, task['payload'], stats)
                         else:
-                            self._enrich(run_id, task['payload'], stats)
-                        self.store.task_state(task['id'], 'done')
+                            self._enrich(run_id, task['payload'], stats, task_id=task['id'])
+                        if task['kind'] != 'enrich':
+                            self.store.task_state(task['id'], 'done')
                         self.flush_exports(run_id, force=task['kind'] != 'enrich' and not params.get('refresh_existing'))
                     except FutureYearPending as error:
                         self.store.db.rollback()

@@ -733,9 +733,7 @@ def unified_search(
             win, notes = fn()
             return ('ok', win, notes)
         except ValueError:
-            if name in ('ieee', 'arxiv'):
-                raise
-            return ('err', None, [])
+            raise
         except (sqlite3.Error, OSError, RuntimeError, pymysql.MySQLError):
             return ('err', None, [])
 

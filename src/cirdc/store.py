@@ -256,10 +256,11 @@ class Store:
         result['payload'] = json.loads(result['payload'])
         return result
 
-    def task_state(self, task_id, status, error=None):
+    def task_state(self, task_id, status, error=None, *, commit=True):
         self.execute('UPDATE tasks SET status=%s,error=%s,attempts=attempts+%s WHERE id=%s',
                      (status, error, int(status == 'running'), task_id))
-        self.db.commit()
+        if commit:
+            self.db.commit()
 
     def counts(self, run_id):
         rows = self.execute('SELECT status,COUNT(*) AS n FROM tasks WHERE run_id=%s GROUP BY status', (run_id,))

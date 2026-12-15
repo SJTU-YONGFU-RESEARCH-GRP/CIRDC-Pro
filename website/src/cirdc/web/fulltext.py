@@ -439,17 +439,8 @@ def public_passage(row, ranges, query_plan, mode):
 
 
 def paper_hits(db, number, query_plan, mode, prefix=''):
-    if mode != 'approximate':
-        expression = mode_expression(query_plan, mode)
-        rows = db.execute(
-            'SELECT p.ordinal,p.kind,p.section,p.section_id,p.text,p.version FROM '
-            + prefix + 'passage_search CROSS JOIN ' + prefix + 'passages p ON p.id=passage_search.rowid '
-            'WHERE passage_search MATCH ? AND p.number=? ORDER BY p.ordinal',
-            (expression, number),
-        ).fetchall()
-    else:
-        rows = db.execute('SELECT ordinal,kind,section,section_id,text,version FROM ' + prefix + 'passages '
-                          'WHERE number=? ORDER BY ordinal', (number,)).fetchall()
+    rows = db.execute('SELECT ordinal,kind,section,section_id,text,version FROM ' + prefix + 'passages '
+                      'WHERE number=? ORDER BY ordinal', (number,)).fetchall()
     groups, hits = alternatives(query_plan, mode), []
     for row in rows:
         ranges = match_passage(row['text'], groups, mode)
@@ -459,17 +450,15 @@ def paper_hits(db, number, query_plan, mode, prefix=''):
 
 
 def _batch_paper_hits(db, numbers, query_plan, mode, prefix=''):
-    if not numbers or mode == 'approximate':
-        return {number: paper_hits(db, number, query_plan, mode, prefix) for number in numbers}
-    expression = mode_expression(query_plan, mode)
+    if not numbers:
+        return {}
     marks = ','.join('?' for _ in numbers)
     groups = alternatives(query_plan, mode)
     hits_by_number = {number: [] for number in numbers}
     rows = db.execute(
-        'SELECT p.number,p.ordinal,p.kind,p.section,p.section_id,p.text,p.version FROM '
-        + prefix + 'passage_search CROSS JOIN ' + prefix + 'passages p ON p.id=passage_search.rowid '
-        'WHERE passage_search MATCH ? AND p.number IN (' + marks + ') ORDER BY p.number,p.ordinal',
-        (expression, *numbers),
+        'SELECT number,ordinal,kind,section,section_id,text,version FROM '
+        + prefix + 'passages WHERE number IN (' + marks + ') ORDER BY number,ordinal',
+        tuple(numbers),
     ).fetchall()
     for row in rows:
         ranges = match_passage(row['text'], groups, mode)

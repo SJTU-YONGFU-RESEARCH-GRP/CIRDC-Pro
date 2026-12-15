@@ -382,7 +382,7 @@ def test_enrich_batches_dirty_exports_and_skips_empty_export_scans(tmp_path):
     }
     store.execute.side_effect = fake_execute
     store.mark_export_dirty.side_effect = lambda rid, rel: dirty_marks.append((rid, rel))
-    store.task_state.side_effect = lambda tid, st, err=None: events.append((tid, st))
+    store.task_state.side_effect = lambda tid, st, err=None, **kw: events.append((tid, st))
     store.counts.return_value = {'done': 2, 'total': 2, 'exports_pending': 0}
 
     provider = Mock()
@@ -420,6 +420,48 @@ def test_enrich_batches_dirty_exports_and_skips_empty_export_scans(tmp_path):
     assert any("status='dirty'" in q for q, _ in export_queries)
     assert service._has_dirty_exports is False
     assert service._export_updates == 0
+
+
+def test_flush_exports_enrich_projects_only_document_fields_and_recovers_interrupted_task(tmp_path):
+    config = Config(tmp_path, tmp_path / 'state')
+    relative = 'articleInfo/Journals/10/2026.json'
+    path = config.destination(relative)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps([
+        {'articleNumber': '1', 'articleTitle': 'P1', 'volume': 'PP'},
+    ]))
+    staged = []
+
+    def fake_execute(sql, params=()):
+        if "FROM exports WHERE run_id=%s AND status='dirty'" in sql:
+            return [{'path': relative}]
+        if "FROM exports WHERE run_id=%s AND status='pending'" in sql:
+            return []
+        if 'FROM papers p JOIN paper_files f' in sql:
+            assert "p.abstract_state IN ('complete','no_data')" in sql
+            return [{
+                'number': '1',
+                'data': json.dumps({
+                    'articleNumber': '1',
+                    'volume': '9',
+                    'abstract': 'Recovered Abstract',
+                    'keywords': {'IEEE Keywords': ['ADC']},
+                }),
+                'kind': 'enrich',
+            }]
+        return []
+
+    store = Mock()
+    store.execute.side_effect = fake_execute
+    store.stage_export.side_effect = lambda rid, rel, rows: staged.append((rid, rel, rows))
+    service = Service(config, store=store, provider=Mock())
+    service.flush_exports('run-recover', force=True)
+
+    assert len(staged) == 1
+    merged = staged[0][2][0]
+    assert merged['abstract'] == 'Recovered Abstract'
+    assert merged['keywords'] == {'IEEE Keywords': ['ADC']}
+    assert merged['volume'] == 'PP'
 
 
 def test_reconcile_enrichment_short_circuits_and_uses_indexed_run_lookup(tmp_path):

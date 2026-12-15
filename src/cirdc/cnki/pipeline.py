@@ -182,12 +182,45 @@ def _export_local(store):
             stream.flush()
             os.fsync(stream.fileno())
         digest = hasher.hexdigest()
-        os.replace(staged, target)
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        verify = hashlib.sha256()
+        with staged.open('rb') as stream:
+            for chunk in iter(lambda: stream.read(65536), b''):
+                verify.update(chunk)
+        if verify.hexdigest() != digest:
+            raise ValueError('staging_checksum_mismatch')
+        publish = True
+        if target.exists():
+            prior_hash = hashlib.sha256()
+            with target.open('rb') as stream:
+                for chunk in iter(lambda: stream.read(65536), b''):
+                    prior_hash.update(chunk)
+            prior_digest = prior_hash.hexdigest()
+            if prior_digest == digest:
+                publish = False
+            else:
+                backup_dir = root / '.backups'
+                backup_dir.mkdir(exist_ok=True)
+                backup = backup_dir / (target.name + '.' + prior_digest)
+                if backup.exists():
+                    check_hash = hashlib.sha256()
+                    with backup.open('rb') as stream:
+                        for chunk in iter(lambda: stream.read(65536), b''):
+                            check_hash.update(chunk)
+                    if check_hash.hexdigest() != prior_digest:
+                        raise ValueError('backup_checksum_mismatch')
+                else:
+                    with target.open('rb') as src, backup.open('xb') as dst:
+                        for chunk in iter(lambda: src.read(65536), b''):
+                            dst.write(chunk)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+        if publish:
+            os.replace(staged, target)
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         staged.unlink(missing_ok=True)
     manifest = dict(schema_version=1, file='papers.jsonl', format='jsonl', status='available',
