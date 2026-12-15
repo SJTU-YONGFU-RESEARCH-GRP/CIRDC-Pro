@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",
-    "test": "node --experimental-strip-types --test tests/*.test.ts && vitest run tests/crossLinks.test.tsx tests/identifierFallback.test.tsx tests/documentImageViewer.test.tsx"
+    "test": "node --experimental-strip-types --test tests/*.test.ts && vitest run tests/crossLinks.test.tsx tests/identifierFallback.test.tsx tests/documentImageViewer.test.tsx tests/renderPerf.test.tsx"
   },
   "dependencies": {
     "katex": "^0.18.10",

@@ -22,6 +22,12 @@ type Fetcher=(path:string,method?:string,data?:unknown)=>Promise<any>;
 type Resource={href:string;kind?:string};
 type TocEntry={id:string;title:string;level:number};
 const sidebarQuery='(min-width:1200px)';
+const mathRenderBatchSize=40;
+function renderDocumentMathNode(node:HTMLElement){
+ let tex=node.dataset.copyTex??node.textContent??'';const display=node.dataset.copyDisplay==='block'||tex.startsWith('\\[');tex=tex.replace(/^\\[([]/,'').replace(/\\[)\]]$/,'');
+ node.dataset.copyTex=tex;node.dataset.copyDisplay=display?'block':'inline';
+ try{katex.render(documentMathForDisplay(tex,display),node,{displayMode:display,throwOnError:false,trust:false,strict:'ignore',output:'htmlAndMathml',maxExpand:1000});}catch{node.textContent=tex;}
+}
 function localURL(value:string){const u=new URL(value,location.origin);if(u.origin!==location.origin||!u.pathname.startsWith('/api/'))throw Error('Invalid resource URL');return u.pathname+u.search;}
 
 /** Reading-text provenance; publisher HTML remains the default for IEEE documents. */
@@ -44,6 +50,7 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
  const selectedPDF=pdfChoice?.href===resource?.href?pdfChoice?.version:undefined;
  const [retry,setRetry]=useState(0);const retryRequested=useRef(false);
  const element=useRef<HTMLDivElement>(null),tocElement=useRef<HTMLDetailsElement>(null);const current=useRef(0);
+ const scheduleMathOverflow=useRef<(()=>void)|null>(null);
  const [activeSection,setActiveSection]=useState(''),[tocOpen,setTocOpen]=useState(()=>window.matchMedia(sidebarQuery).matches);
  const [headingTitles,setHeadingTitles]=useState<Record<string,string>>({});
  const arxiv=paperSource==='arxiv'||!!value?.document?.source?.startsWith('arxiv_');
@@ -95,11 +102,21 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
   restoreDocumentReferences(element.current);
   restoreDocumentAlgorithms(element.current);
   if(value?.document?.source==='ieee_html'||arxiv)restoreDocumentMathSources(element.current,t('查看公式源码'));
-  for(const node of element.current.querySelectorAll<HTMLElement>('.doc-math')){
-   let tex=node.dataset.copyTex??node.textContent??'';const display=node.dataset.copyDisplay==='block'||tex.startsWith('\\[');tex=tex.replace(/^\\[([]/,'').replace(/\\[)\]]$/,'');
-   node.dataset.copyTex=tex;node.dataset.copyDisplay=display?'block':'inline';
-   try{katex.render(documentMathForDisplay(tex,display),node,{displayMode:display,throwOnError:false,trust:false,strict:'ignore',output:'htmlAndMathml',maxExpand:1000})}catch{node.textContent=tex}
-  }
+  const nodes=Array.from(element.current.querySelectorAll<HTMLElement>('.doc-math'));
+  const initial=Math.min(nodes.length,mathRenderBatchSize);
+  for(let i=0;i<initial;i++)renderDocumentMathNode(nodes[i]);
+  if(nodes.length<=mathRenderBatchSize)return;
+  let cancelled=false,frame:number|null=null,index=initial;
+  const renderBatch=()=>{
+   frame=null;
+   if(cancelled)return;
+   const end=Math.min(nodes.length,index+mathRenderBatchSize);
+   for(;index<end;index++)renderDocumentMathNode(nodes[index]);
+   if(index<nodes.length){frame=requestAnimationFrame(renderBatch);}
+   else{scheduleMathOverflow.current?.();}
+  };
+  frame=requestAnimationFrame(renderBatch);
+  return()=>{cancelled=true;if(frame!==null)cancelAnimationFrame(frame);};
  },[body,value?.document?.source,paperNumber,arxiv]);
  useEffect(()=>{
   const container=element.current;if(!container||!body)return;
@@ -124,13 +141,14 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
  // Large reading fonts may make an inline formula wider than the whole article.
  useEffect(()=>{
   const container=element.current;if(!container||!body)return;
-  const formulas=Array.from(container.querySelectorAll<HTMLElement>('.doc-math')).filter(node=>!node.querySelector('.katex-display'));
+  const formulas=Array.from(container.querySelectorAll<HTMLElement>('.doc-math'));
   let frame=0,disposed=false;
   const update=()=>{
    frame=0;
    const containerWidth=container.clientWidth,cellWidths=new Map<HTMLElement,number>();
    const pending:[HTMLElement,boolean][]=[];
    for(const node of formulas){
+    if(node.dataset.copyDisplay==='block'||node.querySelector('.katex-display'))continue;
     const cell=node.closest<HTMLElement>('.document-algorithm-content');
     let width=containerWidth;
     if(cell){
@@ -143,13 +161,13 @@ export function DocumentReader({resource,fetcher,onReady,paperNumber,onReference
    }
    for(const [node,overflow] of pending)node.classList.toggle('math-overflow',overflow);
   };
-  const schedule=()=>{if(!frame)frame=requestAnimationFrame(update);};
+  const schedule=()=>{if(!disposed&&!frame)frame=requestAnimationFrame(update);};
+  scheduleMathOverflow.current=schedule;
   const resize=typeof ResizeObserver==='undefined'?undefined:new ResizeObserver(schedule);
   resize?.observe(container);
   for(const cell of container.querySelectorAll<HTMLElement>('.document-algorithm-content'))resize?.observe(cell);
-  for(const node of formulas)for(const base of node.querySelectorAll<HTMLElement>(':scope>.katex>.katex-html>.base'))resize?.observe(base);
   window.addEventListener('resize',schedule);void document.fonts?.ready.then(()=>{if(!disposed)schedule();});schedule();
-  return()=>{disposed=true;cancelAnimationFrame(frame);resize?.disconnect();window.removeEventListener('resize',schedule);};
+  return()=>{disposed=true;if(scheduleMathOverflow.current===schedule)scheduleMathOverflow.current=null;cancelAnimationFrame(frame);resize?.disconnect();window.removeEventListener('resize',schedule);};
  },[body]);
  // Track the section at the reading line, including fast jumps and image reflow.
  useEffect(()=>{
