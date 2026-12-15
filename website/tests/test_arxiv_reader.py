@@ -346,9 +346,9 @@ def test_connection_caches_arxiv_identity_within_ttl_and_never_caches_failures(m
     monkeypatch.setattr(arxiv_mod.pymysql, "connect", lambda **kw: FakeConn())
 
     c1 = object.__new__(Catalog)
-    c1.config = {"mysql": {"host": "db.local", "port": 3306, "database": "arxiv_a", "user": "r"}, "database_id": "db-a"}
+    c1.config = {"mysql": {"host": "db.example.invalid", "port": 3306, "database": "arxiv_a", "user": "r"}, "database_id": "db-a"}
     c2 = object.__new__(Catalog)
-    c2.config = {"mysql": {"host": "db.local", "port": 3306, "database": "arxiv_b", "user": "r"}, "database_id": "db-a"}
+    c2.config = {"mysql": {"host": "db.example.invalid", "port": 3306, "database": "arxiv_b", "user": "r"}, "database_id": "db-a"}
 
     # First connection verifies identity; second within 60s reuses TTL cache but still sets READ ONLY.
     with c1.connection():
