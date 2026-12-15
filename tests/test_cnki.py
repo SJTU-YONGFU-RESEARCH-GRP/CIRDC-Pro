@@ -343,3 +343,87 @@ def test_refworks_internal_blank_lines_with_rt_headers(tmp_path):
     rt_less_file = tmp_path / 'rtless.txt'
     rt_less_file.write_text(rt_less_payload, encoding='utf-8')
     assert len(list(importers.iter_records(rt_less_file))) == 2
+
+
+def test_cnki_index_build_batches_index_dirty_clear(tmp_path):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    doc = lambda n: json.dumps(model.normalize({
+        'cnki_id': f'CDFD:10260000{n}.nh', 'db_code': 'CDFD', 'degree': 'doctoral',
+        'title': f'集成电路论文{n}', 'author': f'作者{n}', 'institution': '清华大学',
+        'degree_year': 2026,
+    }, source='jsonl', raw_ref=f't#{n}', raw_hash=f'h{n}')['document'], ensure_ascii=False)
+    dirty_batches = [
+        [
+            {'id': 1, 'document': doc(1), 'content_hash': 'h1', 'deleted': 0},
+            {'id': 2, 'document': doc(2), 'content_hash': 'h2', 'deleted': 0},
+            {'id': 3, 'document': doc(3), 'content_hash': 'h3', 'deleted': 0},
+        ],
+        [],
+    ]
+    executed = []
+
+    def fake_query(sql, params=()):
+        executed.append((sql, params))
+        if 'FROM papers WHERE index_dirty=1' in sql:
+            return dirty_batches.pop(0)
+        return []
+
+    store = Mock()
+    store.config = {
+        'index_path': str(tmp_path / 'cnki.sqlite'),
+        'database_id': 'cnki-batch-test',
+        'batch_size': 250,
+        'batch_sleep': 0.0,
+    }
+    store.transaction.side_effect = lambda: nullcontext()
+    store.query.side_effect = fake_query
+
+    result = index.build(store, 'job-batch-1')
+    assert result == {'status': 'complete', 'documents': 3}
+    dirty_updates = [(sql, params) for sql, params in executed if 'SET index_dirty=0' in sql]
+    assert len(dirty_updates) == 1
+    assert 'WHERE (id,content_hash) IN ((%s,%s),(%s,%s),(%s,%s))' in dirty_updates[0][0]
+    assert dirty_updates[0][1] == (1, 'h1', 2, 'h2', 3, 'h3')
+
+
+def test_cnki_export_local_streams_to_temp_file_and_matches_manifest(tmp_path):
+    import hashlib
+    from cirdc.cnki.store import LocalStore
+
+    config = {
+        'raw_root': str(tmp_path / 'data'),
+        'state_dir': str(tmp_path / 'state'),
+        'index_path': str(tmp_path / 'state' / 'index.sqlite'),
+        'database_id': 'cnki-stream-test',
+    }
+    store = LocalStore(config)
+    try:
+        # Empty export works cleanly
+        empty_manifest = pipeline._export_local(store)
+        assert empty_manifest['records'] == 0
+        assert empty_manifest['bytes'] == 0
+        assert empty_manifest['sha256'] == hashlib.sha256(b'').hexdigest()
+
+        with store.transaction():
+            for n in range(1, 6):
+                item = model.normalize(
+                    {'title': f'流式导出测试{n}', 'author': f'作者{n}', 'institution': '复旦大学',
+                     'degree': 'doctoral', 'degree_year': 2025, 'db_code': 'CDFD'},
+                    source='jsonl', raw_ref=f'test#{n}', raw_hash=f'hash-{n}',
+                )
+                store.upsert(item, 'batch-stream')
+        manifest = pipeline._export_local(store)
+    finally:
+        store.close()
+
+    meta_dir = tmp_path / 'data' / 'metadata'
+    exported_bytes = (meta_dir / 'papers.jsonl').read_bytes()
+    assert manifest['records'] == 5
+    assert manifest['bytes'] == len(exported_bytes)
+    assert manifest['sha256'] == hashlib.sha256(exported_bytes).hexdigest()
+    lines = exported_bytes.decode('utf-8').splitlines()
+    assert len(lines) == 5
+    assert [json.loads(line)['paper_id'] for line in lines] == [1, 2, 3, 4, 5]
+    assert not list(meta_dir.glob('.staging-*'))

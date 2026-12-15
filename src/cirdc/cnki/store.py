@@ -128,23 +128,35 @@ class Store:
             return {**doc, **{key: previous[key] for key in ('cnki_id', 'title', 'dedup_fingerprint')}}
         return doc
 
-    def register_aliases(self, paper_id, doc):
-        for kind, value in aliases(doc):
-            if kind == 'dedup_fingerprint':
-                continue
-            existing = self.query('SELECT paper_id FROM paper_aliases WHERE alias_kind=%s AND alias_value=%s',
-                                  (kind, value))
-            if existing and existing[0]['paper_id'] != paper_id:
-                raise PaperIdentityError('paper_alias_conflict', paper_ids=(existing[0]['paper_id'], paper_id))
-            if not existing:
-                self.query('INSERT INTO paper_aliases(alias_kind,alias_value,paper_id) VALUES (%s,%s,%s)',
-                           (kind, value, paper_id))
+    def _register_alias_pairs(self, paper_id, pairs):
+        unique = list(dict.fromkeys(
+            (kind, value) for kind, value in pairs if kind != 'dedup_fingerprint'
+        ))
+        if not unique:
+            return
+        clause = ' OR '.join(['(alias_kind=%s AND alias_value=%s)'] * len(unique))
+        params = tuple(part for pair in unique for part in pair)
+        rows = self.query('SELECT alias_kind,alias_value,paper_id FROM paper_aliases WHERE ' + clause, params)
+        found = {(row['alias_kind'], row['alias_value']): row['paper_id'] for row in rows}
+        missing = []
+        for pair in unique:
+            owner = found.get(pair)
+            if owner is not None and owner != paper_id:
+                raise PaperIdentityError('paper_alias_conflict', paper_ids=(owner, paper_id))
+            if owner is None:
+                missing.append((pair[0], pair[1], paper_id))
+        if missing:
+            self.many('INSERT INTO paper_aliases(alias_kind,alias_value,paper_id) VALUES (%s,%s,%s)', missing)
 
-    def upsert(self, item, batch_id):
-        old = self.find_document(item['document'])
+    def register_aliases(self, paper_id, doc):
+        self._register_alias_pairs(paper_id, aliases(doc))
+
+    def upsert(self, item, batch_id, existing=None):
+        old = existing if existing is not None else self.find_document(item['document'])
         if old and not self.is_local:
             old = self.query('SELECT * FROM papers WHERE id=%s FOR UPDATE', (old['id'],))[0]
         doc = merge_document(old, item)
+        previous = None
         if old:
             previous = json.loads(old['document'])
             old_state = previous.get('abstract_state') or classify_abstract_state(previous.get('abstract'))
@@ -175,14 +187,16 @@ class Store:
             paper_id = old['id']
             self.query(f'UPDATE {self.table} SET ' + ','.join(key + '=%s' for key in values) + ' WHERE id=%s',
                        (*values.values(), paper_id))
-            self.register_aliases(paper_id, json.loads(old['document']))
         else:
             self.query(f'INSERT INTO {self.table}(' + ','.join(values) + ') VALUES (' +
                        ','.join(['%s'] * len(values)) + ')', tuple(values.values()))
             paper_id = self.query('SELECT last_insert_rowid() AS id' if self.is_local else
                                   'SELECT LAST_INSERT_ID() AS id')[0]['id']
-        self.register_aliases(paper_id, item['document'])
-        self.register_aliases(paper_id, doc)
+        alias_sources = (previous, item['document'], doc) if old else (item['document'], doc)
+        self._register_alias_pairs(
+            paper_id,
+            (pair for source in alias_sources for pair in aliases(source)),
+        )
         exists = self.query('SELECT paper_id FROM observations WHERE paper_id=%s AND source=%s AND raw_hash=%s',
                             (paper_id, item['source'], item['raw_hash']))
         if not exists:

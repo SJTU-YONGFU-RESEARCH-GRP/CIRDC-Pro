@@ -15,8 +15,8 @@ def publication_stage(record):
     return 'unknown'
 
 
-def scope_condition(service, params):
-    """Use existing file membership, so a changed publication year cannot exclude an ID."""
+def _scope_filter(service, params):
+    """Build paper_files path predicates for the selected publication/year scope."""
     publication, year = params.get('publication'), params.get('year')
     if publication is None and year is None:
         return '', []
@@ -24,7 +24,10 @@ def scope_condition(service, params):
     if year is None:
         patterns = [f'articleInfo/{kind}/{publication}/%' for kind in ('Journals', 'Conferences')]
     else:
-        patterns = [f'articleInfo/Journals/{publication or "%"}/{int(year)}.json']
+        if publication is not None:
+            paths.append(f'articleInfo/Journals/{publication}/{int(year)}.json')
+        else:
+            patterns = [f'articleInfo/Journals/%/{int(year)}.json']
         for parent, venue in service.indexes()['Conferences'].items():
             if publication is not None and str(parent) != str(publication):
                 continue
@@ -36,8 +39,16 @@ def scope_condition(service, params):
     if paths:
         clauses.append('f.path IN (' + ','.join(['%s'] * len(paths)) + ')')
         values.extend(paths)
+    return ' OR '.join(clauses), values
+
+
+def scope_condition(service, params):
+    """Use existing file membership, so a changed publication year cannot exclude an ID."""
+    predicate, values = _scope_filter(service, params)
+    if not predicate:
+        return '', []
     return (' AND EXISTS (SELECT 1 FROM paper_files f WHERE f.number=p.number AND ('
-            + ' OR '.join(clauses) + '))'), values
+            + predicate + '))'), values
 
 
 def seed(service, run_id, params, stats):
@@ -46,14 +57,22 @@ def seed(service, run_id, params, stats):
     # This marker is set only by new update submissions. Resuming an older job
     # never expands its frozen workflow merely because newer code is installed.
     if params.get('early_access_refresh') and params.get('stage') in ('all', 'metadata'):
-        clause, values = scope_condition(service, params)
+        predicate, values = _scope_filter(service, params)
         last = ''
         while True:
-            rows = service.store.execute(
-                'SELECT p.number FROM papers p WHERE p.number>%s AND ('
-                "LOWER(JSON_UNQUOTE(JSON_EXTRACT(p.data,'$.articleContentType'))) LIKE %s "
-                "OR UPPER(JSON_UNQUOTE(JSON_EXTRACT(p.data,'$.volume')))=%s)" + clause
-                + ' ORDER BY p.number LIMIT 500', (last, '%early access%', 'PP', *values))
+            if predicate:
+                rows = service.store.execute(
+                    'SELECT DISTINCT p.number FROM paper_files f STRAIGHT_JOIN papers p ON p.number=f.number '
+                    'WHERE (' + predicate + ') AND p.number>%s AND ('
+                    "LOWER(JSON_UNQUOTE(JSON_EXTRACT(p.data,'$.articleContentType'))) LIKE %s "
+                    "OR UPPER(JSON_UNQUOTE(JSON_EXTRACT(p.data,'$.volume')))=%s)"
+                    ' ORDER BY p.number LIMIT 500', (*values, last, '%early access%', 'PP'))
+            else:
+                rows = service.store.execute(
+                    'SELECT p.number FROM papers p WHERE p.number>%s AND ('
+                    "LOWER(JSON_UNQUOTE(JSON_EXTRACT(p.data,'$.articleContentType'))) LIKE %s "
+                    "OR UPPER(JSON_UNQUOTE(JSON_EXTRACT(p.data,'$.volume')))=%s)"
+                    ' ORDER BY p.number LIMIT 500', (last, '%early access%', 'PP'))
             if not rows:
                 break
             service.store.add_tasks(run_id, 'early_access',
@@ -92,6 +111,8 @@ def refresh(service, run_id, payload, record=None):
     service.store.execute('UPDATE tasks SET payload=%s WHERE run_id=%s AND kind=%s AND task_key=%s',
                           (json.dumps(payload), run_id, 'early_access', number))
     service.store.db.commit()
+    if files and hasattr(service, '_mark_export_state'):
+        service._mark_export_state(run_id, dirty=True)
 
 
 def summary(store, run_id):

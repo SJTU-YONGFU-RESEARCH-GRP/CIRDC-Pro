@@ -1,6 +1,8 @@
 """Shard ingestion, incremental synchronization and durable enrichment writeback."""
 import hashlib
 import json
+import os
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -90,11 +92,23 @@ def _archive(config, target, fmt, prepare_document=None):
 def _writeback(store):
     """A committed dirty row remains recoverable until every membership is published."""
     dirty = store.query(f'SELECT id,document FROM {store.table} WHERE shard_dirty=1 ORDER BY id')
+    if not dirty:
+        return 0
+    docs_by_id = {row['id']: json.loads(row['document']) for row in dirty}
+    dirty_ids = list(docs_by_id)
     paths = {}
-    for row in dirty:
-        doc = json.loads(row['document'])
-        for member in store.query('SELECT path,ordinal FROM paper_files WHERE paper_id=%s', (row['id'],)):
-            paths.setdefault(member['path'], []).append((row['id'], member['ordinal'], doc))
+    member_ids = set()
+    for offset in range(0, len(dirty_ids), 500):
+        chunk = dirty_ids[offset:offset + 500]
+        placeholders = ','.join(['%s'] * len(chunk))
+        for member in store.query(
+            f'SELECT paper_id,path,ordinal FROM paper_files WHERE paper_id IN ({placeholders}) '
+            'ORDER BY paper_id,ordinal',
+            tuple(chunk),
+        ):
+            pid = member['paper_id']
+            member_ids.add(pid)
+            paths.setdefault(member['path'], []).append((pid, member['ordinal'], docs_by_id[pid]))
     updates = []
     for path, members in paths.items():
         if not path.startswith('articleInfo/') or not path.endswith('.json'):
@@ -110,27 +124,74 @@ def _writeback(store):
             merged = merge_document({'document': current}, {'document': doc})
             merged['cnki_id'] = doc['cnki_id']
             snapshot['records'][ordinal] = merged
-        digest = shards.write(store.config, snapshot)
+        digest = shards.write(store.config, snapshot, False)
         updates.append((path, snapshot, digest))
+    if updates:
+        catalog_path, catalog = shards._load_catalog(store.config)
+        catalog_changed = False
+        for _, snapshot, _ in updates:
+            if shards._register(catalog, snapshot):
+                catalog_changed = True
+        if catalog_changed:
+            shards.atomic_json(catalog_path, catalog)
+    cleared_ids = sorted(member_ids)
     with store.transaction():
         for path, snapshot, digest in updates:
             store.record_manifest(path, snapshot, digest)
-        for row in dirty:
-            # No membership means the row still needs its source shard to be synchronized.
-            if store.query('SELECT path FROM paper_files WHERE paper_id=%s', (row['id'],)):
-                store.query(f'UPDATE {store.table} SET shard_dirty=0 WHERE id=%s', (row['id'],))
+        # No membership means the row still needs its source shard to be synchronized.
+        for offset in range(0, len(cleared_ids), 500):
+            chunk = cleared_ids[offset:offset + 500]
+            placeholders = ','.join(['%s'] * len(chunk))
+            store.query(
+                f'UPDATE {store.table} SET shard_dirty=0 WHERE id IN ({placeholders})',
+                tuple(chunk),
+            )
     return len(updates)
 
 
 def _export_local(store):
-    rows = store.query('SELECT id,document,deleted FROM documents ORDER BY id')
-    data = b''.join((encode({'schema_version': 1, 'paper_id': row['id'],
-                            **json.loads(row['document']), 'deleted': bool(row['deleted'])}) + '\n').encode('utf-8')
-                    for row in rows)
     root = metadata_root(store.config)
-    digest = shards.atomic_bytes(root / 'papers.jsonl', data)
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / 'papers.jsonl'
+    fd, temp_name = tempfile.mkstemp(prefix='.staging-', dir=root)
+    staged = Path(temp_name)
+    hasher = hashlib.sha256()
+    total_bytes = 0
+    count = 0
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            last_id = None
+            while True:
+                if last_id is None:
+                    rows = store.query('SELECT id,document,deleted FROM documents ORDER BY id LIMIT 500')
+                else:
+                    rows = store.query(
+                        'SELECT id,document,deleted FROM documents WHERE id>%s ORDER BY id LIMIT 500',
+                        (last_id,),
+                    )
+                if not rows:
+                    break
+                for row in rows:
+                    line = (encode({'schema_version': 1, 'paper_id': row['id'],
+                                    **json.loads(row['document']), 'deleted': bool(row['deleted'])}) + '\n').encode('utf-8')
+                    stream.write(line)
+                    hasher.update(line)
+                    total_bytes += len(line)
+                    count += 1
+                last_id = rows[-1]['id']
+            stream.flush()
+            os.fsync(stream.fileno())
+        digest = hasher.hexdigest()
+        os.replace(staged, target)
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        staged.unlink(missing_ok=True)
     manifest = dict(schema_version=1, file='papers.jsonl', format='jsonl', status='available',
-                    mode='local_preview', records=len(rows), sha256=digest, bytes=len(data),
+                    mode='local_preview', records=count, sha256=digest, bytes=total_bytes,
                     database_id=store.config['database_id'], generated_at=shards.now())
     shards.atomic_json(root / 'manifest.json', manifest)
     return manifest
@@ -152,11 +213,10 @@ def _sync(store, *, reindex=True, publish_jsonl=True):
     # Keep committed pending metadata authoritative while ingesting any newer source snapshots.
     pending = {row['id']: json.loads(row['document']) for row in
                store.query(f'SELECT id,document FROM {store.table} WHERE shard_dirty=1')}
-    for path, snapshot in shards.snapshots(store.config):
+    for path, snapshot, digest in shards.snapshots(store.config, include_digest=True):
         scanned += 1
         if shards._register(catalog, snapshot):
             catalog_changed = True
-        digest = hashlib.sha256(shards.safe_path(store.config, path).read_bytes()).hexdigest()
         prior = store.query('SELECT sha256 FROM manifests WHERE path=%s', (path,))
         if prior and prior[0]['sha256'] == digest:
             skipped += 1
@@ -166,13 +226,13 @@ def _sync(store, *, reindex=True, publish_jsonl=True):
             store.query('DELETE FROM paper_files WHERE path=%s', (path,))
             for ordinal, doc in enumerate(snapshot['records']):
                 item = _item(doc)
-                existing = store.find_document(item['document'])
+                existing = store.find_document(item['document']) if pending else None
                 if existing and existing['id'] in pending:
                     merged = merge_document({'document': item['document']},
                                             {'document': pending[existing['id']]})
                     merged['cnki_id'] = pending[existing['id']]['cnki_id']
                     item = _item(merged)
-                res = store.upsert(item, uuid.uuid4().hex)
+                res = store.upsert(item, uuid.uuid4().hex, existing=existing)
                 if res['paper_id'] in ids:
                     raise ValueError('duplicate_paper_in_shard')
                 ids.add(res['paper_id'])
@@ -341,6 +401,7 @@ def _enrich(store, source):
     prepared = []
     targets = set()
     reference_requests = []
+    verified_shards = {}
     # Validate every target before accepting a multi-record patch transaction.
     for patch in patches:
         paper = store.paper(patch.get('cnki_id'), paper_id=patch.get('paper_id'))
@@ -349,17 +410,21 @@ def _enrich(store, source):
         if paper['id'] in targets:
             raise ValueError('duplicate_enrich_target')
         targets.add(paper['id'])
-        if not store.query('SELECT path FROM paper_files WHERE paper_id=%s', (paper['id'],)):
+        members = store.query('SELECT path FROM paper_files WHERE paper_id=%s', (paper['id'],))
+        if not members:
             raise ValueError('enrich_requires_shard_membership')
         if patch.get('paper_id') and patch.get('cnki_id'):
             alternate = store.paper(patch['cnki_id'])
             if not alternate or alternate['id'] != paper['id']:
                 ids = (paper['id'], alternate['id']) if alternate else (paper['id'],)
                 raise PaperIdentityError('enrich_identity_conflict', paper_ids=ids)
-        for member in store.query('SELECT path FROM paper_files WHERE paper_id=%s', (paper['id'],)):
-            actual = hashlib.sha256(shards.safe_path(store.config, member['path']).read_bytes()).hexdigest()
-            manifest = store.query('SELECT sha256 FROM manifests WHERE path=%s', (member['path'],))
-            if not manifest or actual != manifest[0]['sha256']:
+        for member in members:
+            shard_path = member['path']
+            if shard_path not in verified_shards:
+                actual = hashlib.sha256(shards.safe_path(store.config, shard_path).read_bytes()).hexdigest()
+                manifest = store.query('SELECT sha256 FROM manifests WHERE path=%s', (shard_path,))
+                verified_shards[shard_path] = bool(manifest and actual == manifest[0]['sha256'])
+            if not verified_shards[shard_path]:
                 raise ValueError('enrich_requires_sync')
         fields = patch.get('fields', {key: val for key, val in patch.items() if key in PATCH_FIELDS})
         if 'references' in fields or 'reference_metadata' in fields:

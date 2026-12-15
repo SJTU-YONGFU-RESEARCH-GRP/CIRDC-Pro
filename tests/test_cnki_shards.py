@@ -853,3 +853,172 @@ def test_large_shard_alias_merge():
     merger.add(richer)
     assert len(records) == 6000
     assert records[5999]['cnki_id'] == old and records[5999]['doi'] == DOI
+
+
+def test_sync_avoids_duplicate_find_document_and_deduplicates_alias_queries(config, tmp_path, monkeypatch):
+    shards.plan(config, SHARD, 2)
+    source = export_file(tmp_path, [
+        record(1, doi='10.27154/d.cnki.ghnsu.2026.000201', filename='1026000201.nh'),
+        record(2, doi='10.27154/d.cnki.ghnsu.2026.000202', filename='1026000202.nh'),
+    ])
+    shards.stage_batch(config, source, SHARD, '1-2')
+
+    # Verify shards.snapshots(include_digest=True) reads each shard file only once
+    read_calls = []
+    real_read_with_digest = shards.read_with_digest
+
+    def spy_read_with_digest(cfg, shard_id):
+        read_calls.append(shard_id)
+        return real_read_with_digest(cfg, shard_id)
+
+    monkeypatch.setattr(shards, 'read_with_digest', spy_read_with_digest)
+
+    store = LocalStore(config)
+    try:
+        find_calls = []
+        alias_selects = []
+        real_find = store.find_document
+        real_query = store.query
+
+        def spy_find(doc):
+            find_calls.append(doc['cnki_id'])
+            return real_find(doc)
+
+        def spy_query(sql, params=()):
+            if 'FROM paper_aliases WHERE' in sql:
+                alias_selects.append(sql)
+            return real_query(sql, params)
+
+        monkeypatch.setattr(store, 'find_document', spy_find)
+        monkeypatch.setattr(store, 'query', spy_query)
+
+        res = pipeline._sync(store, publish_jsonl=False)
+        assert res['imported'] == 2
+        assert read_calls == [SHARD]
+        # 1 find_document per paper during sync (no double lookup) + 2 during writeback identity verification
+        assert len(find_calls) == 4
+        # 1 batched alias lookup per upserted paper (not 2-3x per paper)
+        assert len(alias_selects) == 2
+
+        # With pending dirty row + shard change: _sync passes existing=existing so upsert skips 2nd find_document
+        with store.transaction():
+            store.query('UPDATE documents SET shard_dirty=1 WHERE id=1')
+            store.query('DELETE FROM manifests')
+        find_calls.clear()
+        alias_selects.clear()
+        res2 = pipeline._sync(store, publish_jsonl=False)
+        assert res2['imported'] == 2
+        # 2 during _sync (1 per paper) + 1 during _writeback for paper 1
+        assert len(find_calls) == 3
+        assert len(alias_selects) == 2
+
+        # Direct upsert(item, batch_id, existing=row) skips find_document; default existing=None calls it
+        existing_row = real_query('SELECT * FROM documents WHERE id=1')[0]
+        item = pipeline._item(json.loads(existing_row['document']))
+        find_calls.clear()
+        with store.transaction():
+            store.upsert(item, 'direct-with-existing', existing=existing_row)
+        assert find_calls == []
+        with store.transaction():
+            store.upsert(item, 'direct-default')
+        assert len(find_calls) == 1
+    finally:
+        store.close()
+
+
+def test_writeback_batches_paper_files_and_updates_catalog_once(config, tmp_path, monkeypatch):
+    shard_a, shard_b = 'CDFD/CLC/TN40/2026', 'CDFD/CLC/TN41/2026'
+    shards.plan(config, shard_a, 2)
+    shards.plan(config, shard_b, 2)
+    shards.stage_batch(config, export_file(tmp_path, [record(1), record(2)], 'a.jsonl'), shard_a, '1-2')
+    shards.stage_batch(config, export_file(tmp_path, [record(3), record(4)], 'b.jsonl'), shard_b, '1-2')
+    pipeline.sync_local(config)
+
+    # Verify shards.write(..., update_catalog=False) skips catalog write
+    catalog_path = shards.safe_path(config, 'catalogInfo/shards.json')
+    catalog_writes = []
+    real_atomic_json = shards.atomic_json
+
+    def spy_atomic_json(path, value):
+        if Path(path) == catalog_path:
+            catalog_writes.append(path)
+        return real_atomic_json(path, value)
+
+    monkeypatch.setattr(shards, 'atomic_json', spy_atomic_json)
+    snap_a = shards.read(config, shard_a)
+    snap_a['coverage']['updated_at'] = '2026-01-01T00:00:00Z'
+    shards.write(config, snap_a, update_catalog=False)
+    assert catalog_writes == []
+
+    # Mark all 4 shard papers dirty plus 1 orphan dirty paper without paper_files membership
+    store = LocalStore(config)
+    try:
+        with store.transaction():
+            orphan = model.normalize(record(99), source='jsonl', raw_ref='orphan#1', raw_hash='orh')
+            orphan_res = store.upsert(orphan, 'orphan-batch')
+            store.query('UPDATE documents SET shard_dirty=1')
+        # Touch coverage timestamps on both shards so catalog actually changes on writeback
+        for sid in (shard_a, shard_b):
+            snap = shards.read(config, sid)
+            snap['coverage']['updated_at'] = '2026-01-02T00:00:00Z'
+            shards.write(config, snap, update_catalog=False)
+
+        queries = []
+        real_query = store.query
+
+        def spy_query(sql, params=()):
+            queries.append((sql, params))
+            return real_query(sql, params)
+
+        monkeypatch.setattr(store, 'query', spy_query)
+        rewritten = pipeline._writeback(store)
+        assert rewritten == 2
+        # Catalog updated and fsynced only ONCE after both shards were written
+        assert len(catalog_writes) == 1
+        pf_queries = [sql for sql, _ in queries if 'FROM paper_files WHERE paper_id IN' in sql]
+        dirty_clears = [(sql, params) for sql, params in queries if 'SET shard_dirty=0 WHERE id IN' in sql]
+        assert len(pf_queries) == 1
+        assert len(dirty_clears) == 1
+        assert len(dirty_clears[0][1]) == 4
+        # Orphan paper without membership stays shard_dirty=1
+        remaining = real_query('SELECT id FROM documents WHERE shard_dirty=1')
+        assert [row['id'] for row in remaining] == [orphan_res['paper_id']]
+    finally:
+        store.close()
+
+
+def test_enrich_caches_shard_sha256_and_manifest_per_path(config, tmp_path, monkeypatch):
+    shards.plan(config, SHARD, 3)
+    shards.stage_batch(config, export_file(tmp_path, [record(1), record(2), record(3)]), SHARD, '1-3')
+    pipeline.sync_local(config)
+
+    rows = local_rows(config)
+    patch_file = tmp_path / 'batch_patch.json'
+    patch_file.write_text(json.dumps([
+        {'paper_id': row['id'], 'abstract': f'补全后的完整摘要内容{row["id"]}。' * 15, 'abstract_state': 'complete'}
+        for row in rows
+    ], ensure_ascii=False), encoding='utf-8')
+
+    store = LocalStore(config)
+    try:
+        manifest_checks = []
+        paper_file_checks = []
+        real_query = store.query
+
+        def spy_query(sql, params=()):
+            if sql == 'SELECT sha256 FROM manifests WHERE path=%s':
+                manifest_checks.append(params)
+            elif sql == 'SELECT path FROM paper_files WHERE paper_id=%s':
+                paper_file_checks.append(params)
+            return real_query(sql, params)
+
+        monkeypatch.setattr(store, 'query', spy_query)
+        result = pipeline._enrich(store, patch_file)
+        assert result['status'] == 'complete'
+        assert result['enriched'] == 3
+        assert result['rewritten'] == 1
+        # All 3 patches share one shard: manifest + sha256 verified ONCE, paper_files queried once per patch
+        assert len(manifest_checks) == 1
+        assert len(paper_file_checks) == 3
+    finally:
+        store.close()

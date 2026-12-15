@@ -145,13 +145,23 @@ def atomic_json(path, value):
     return atomic_bytes(path, (encode(value) + '\n').encode('utf-8'))
 
 
-def read(config, shard_id):
-    path = safe_path(config, relative_path(shard_id))
-    data = json.loads(path.read_text(encoding='utf-8'))
+def _parse_snapshot(raw, shard_id):
+    data = json.loads(raw.decode('utf-8'))
     if (data.get('schema_version') != 1 or data.get('shard', {}).get('shard_id') != shard_id or
             not isinstance(data.get('records'), list) or not isinstance(data.get('coverage'), dict)):
         raise ValueError('invalid_shard_snapshot')
     return data
+
+
+def read_with_digest(config, shard_id):
+    path = safe_path(config, relative_path(shard_id))
+    raw = path.read_bytes()
+    return _parse_snapshot(raw, shard_id), hashlib.sha256(raw).hexdigest()
+
+
+def read(config, shard_id):
+    path = safe_path(config, relative_path(shard_id))
+    return _parse_snapshot(path.read_bytes(), shard_id)
 
 
 def _load_catalog(config):
@@ -176,10 +186,11 @@ def _registry(config, snapshot):
         atomic_json(path, catalog)
 
 
-def write(config, snapshot):
+def write(config, snapshot, update_catalog=True):
     shard_id = snapshot['shard']['shard_id']
     digest = atomic_json(safe_path(config, relative_path(shard_id)), snapshot)
-    _registry(config, snapshot)
+    if update_catalog:
+        _registry(config, snapshot)
     return digest
 
 
@@ -534,9 +545,13 @@ def status(config, shard_id=None):
     return _load_catalog(config)[1]
 
 
-def snapshots(config):
+def snapshots(config, *, include_digest=False):
     base = safe_path(config, 'articleInfo')
     for path in sorted(base.glob('*/*/*/*.json')):
         relative = path.relative_to(root(config)).as_posix()
         shard_id = relative[len('articleInfo/'):-5]
-        yield relative, read(config, shard_id)
+        if include_digest:
+            snapshot, digest = read_with_digest(config, shard_id)
+            yield relative, snapshot, digest
+        else:
+            yield relative, read(config, shard_id)

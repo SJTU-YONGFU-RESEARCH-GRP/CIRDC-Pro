@@ -80,8 +80,30 @@ class Service:
         self.request_limiter = RequestLimiter(config.interval)
         self._export_updates = 0
         self._last_export = time.monotonic()
+        self._exports_tracked_run = None
+        self._has_dirty_exports = False
+        self._has_pending_exports = False
         if isinstance(self.provider, IEEE):
             self.provider.limiter = self.request_limiter
+
+    def _init_export_state(self, run_id):
+        rows = self.store.execute(
+            "SELECT DISTINCT status FROM exports WHERE run_id=%s AND status IN ('dirty','pending')",
+            (run_id,),
+        )
+        statuses = {row['status'] for row in rows}
+        self._exports_tracked_run = run_id
+        self._has_dirty_exports = 'dirty' in statuses
+        self._has_pending_exports = 'pending' in statuses
+        self._export_updates = 0
+        self._last_export = time.monotonic()
+
+    def _mark_export_state(self, run_id, *, dirty=False, pending=False):
+        if self._exports_tracked_run == run_id:
+            if dirty:
+                self._has_dirty_exports = True
+            if pending:
+                self._has_pending_exports = True
 
     def indexes(self):
         return {kind: self.storage.read_json('publicationInfo/' + name)
@@ -249,12 +271,19 @@ class Service:
 
     def flush_exports(self, run_id, force=True):
         from pathlib import Path
-        if force or self._export_updates >= 50 or time.monotonic() - self._last_export >= 60:
-            for export in self.store.execute("SELECT path FROM exports WHERE run_id=%s AND status='dirty' ORDER BY path", (run_id,)):
+        tracked = self._exports_tracked_run == run_id
+        if ((not tracked or self._has_dirty_exports)
+                and (force or self._export_updates >= 50 or time.monotonic() - self._last_export >= 60)):
+            dirty_rows = self.store.execute(
+                "SELECT path FROM exports WHERE run_id=%s AND status='dirty' ORDER BY path",
+                (run_id,),
+            )
+            for export in dirty_rows:
                 relative = export['path']
                 rows = self.store.execute(
                     'SELECT p.number,p.data,t.kind FROM papers p JOIN paper_files f ON f.number=p.number '
                     'JOIN tasks t ON t.task_key=p.number AND t.run_id=%s AND t.kind IN (%s,%s) '
+                    "AND (t.status='done' OR (t.kind='early_access' AND JSON_EXTRACT(t.payload,'$.result.applied')=true)) "
                     'WHERE f.path=%s', (run_id, 'early_access', 'enrich', relative))
                 updates = {}
                 for row in rows:
@@ -274,8 +303,14 @@ class Service:
                             records[i] = merge(record, updates[number])
                     self.store.stage_export(run_id, relative, records)
                 self.store.db.commit()
+                if tracked:
+                    self._has_pending_exports = True
+            if tracked:
+                self._has_dirty_exports = False
             self._export_updates = 0
             self._last_export = time.monotonic()
+        if tracked and not self._has_pending_exports:
+            return
         for export in self.store.execute("SELECT * FROM exports WHERE run_id=%s AND status='pending' ORDER BY id", (run_id,)):
             if self.storage.remote:
                 self.storage.publish(export)
@@ -300,6 +335,8 @@ class Service:
                                'ON DUPLICATE KEY UPDATE digest=VALUES(digest)',
                                (export['path'], export['digest']))
             self.store.db.commit()
+        if tracked:
+            self._has_pending_exports = False
 
     def _seed(self, run_id, params, stats):
         if not stats.get('import_seeded'):
@@ -512,6 +549,7 @@ class Service:
         if json.dumps(index, ensure_ascii=False, sort_keys=True) != previous_index:
             self.store.stage_export(run_id, relative, index)
         self.store.db.commit()
+        self._mark_export_state(run_id, pending=True)
 
     def _fetch(self, run_id, payload, stats, rows=None):
         if rows is None:
@@ -536,7 +574,8 @@ class Service:
         canonical = self.store.last_basic_records
         values = [merge(value, canonical.get(str(value['articleNumber']), {})) for value in values]
         snapshot = values + invalid_cached
-        if snapshot != old:
+        staged = snapshot != old
+        if staged:
             self.store.stage_export(run_id, payload['path'], snapshot)
         if invalid_cached:
             stats['cached_rows_without_identifier_retained'] = stats.get('cached_rows_without_identifier_retained', 0) + len(invalid_cached)
@@ -544,6 +583,8 @@ class Service:
                            'ON DUPLICATE KEY UPDATE source_count=VALUES(source_count),checked_at=CURRENT_TIMESTAMP',
                            (payload['path'], len(rows)))
         self.store.db.commit()
+        if staged:
+            self._mark_export_state(run_id, pending=True)
         for key, amount in self.store.last_upsert_stats.items():
             label = 'records_' + key
             stats[label] = stats.get(label, 0) + amount
@@ -561,12 +602,11 @@ class Service:
         self.store.update_document(update, states)
         files = self.store.execute('SELECT path FROM paper_files WHERE number=%s', (payload['number'],))
         for file in files:
-            values = self.storage.read_json(file['path'], [])
-            for i, row in enumerate(values):
-                if isinstance(row, dict) and str(row.get('articleNumber')) == payload['number']:
-                    values[i] = merge(row, update)
-            self.store.stage_export(run_id, file['path'], values)
+            self.store.mark_export_dirty(run_id, file['path'])
         self.store.db.commit()
+        if files:
+            self._export_updates += 1
+            self._mark_export_state(run_id, dirty=True)
         stats['documents_checked'] = stats.get('documents_checked', 0) + 1
         stats['source_no_data_fields'] = stats.get('source_no_data_fields', 0) + sum(v == 'no_data' for v in states.values())
 
@@ -609,8 +649,8 @@ class Service:
                     self._refresh_early_access(run_id, payload, stats, record=value)
                 else:
                     self._enrich(run_id, payload, stats, document=value)
-                self.flush_exports(run_id, force=not params.get('refresh_existing'))
                 self.store.task_state(task['id'], 'done')
+                self.flush_exports(run_id, force=kind != 'enrich' and not params.get('refresh_existing'))
             except FutureYearPending as problem:
                 self.store.db.rollback()
                 self.store.task_state(task['id'], 'deferred', json.dumps(problem.detail))
@@ -725,13 +765,14 @@ class Service:
                 self.store.set_run(run_id, status='running', pid=os.getpid(), stats=stats, error='')
                 self.store.execute("UPDATE tasks SET status='pending' WHERE run_id=%s AND status='running'", (run_id,))
                 self.store.db.commit()
+                self._init_export_state(run_id)
                 self._seed(run_id, params, stats)
                 self.flush_exports(run_id)
                 if workers > 1:
                     return self._parallel_work(run_id, params, stats, stopping, workers)
                 processed = 0
                 while not stopping[0]:
-                    self.flush_exports(run_id, force=not params.get('refresh_existing'))
+                    self.flush_exports(run_id, force=False)
                     task = self.store.next_task(run_id, ['import', 'catalog'])
                     if task is None:
                         self._seed_fetch(run_id, params, stats)
@@ -760,8 +801,8 @@ class Service:
                             self._refresh_early_access(run_id, task['payload'], stats)
                         else:
                             self._enrich(run_id, task['payload'], stats)
-                        self.flush_exports(run_id, force=not params.get('refresh_existing'))
                         self.store.task_state(task['id'], 'done')
+                        self.flush_exports(run_id, force=task['kind'] != 'enrich' and not params.get('refresh_existing'))
                     except FutureYearPending as error:
                         self.store.db.rollback()
                         self.store.task_state(task['id'], 'deferred', json.dumps(error.detail))
@@ -795,5 +836,6 @@ class Service:
             self.store.set_run(run_id, status='blocked', error=type(error).__name__ + ': operation interrupted; inspect local logs')
             raise
         finally:
+            self._exports_tracked_run = None
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

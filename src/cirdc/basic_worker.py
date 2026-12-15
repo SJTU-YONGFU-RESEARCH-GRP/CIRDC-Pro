@@ -21,21 +21,55 @@ def scope_digest(task):
     return digest(canonical({'kind': task['kind'], 'key': task['task_key'], 'payload': payload}))
 
 
-def reconcile_enrichment(service, own_run):
+def reconcile_enrichment(service, own_run, *, force=True, interval=30.0):
     """Regenerate committed document exports from SQL before refreshing basic JSON."""
-    rows = service.store.execute(
-        "SELECT DISTINCT e.run_id,r.params FROM exports e JOIN runs r ON r.id=e.run_id "
-        "WHERE e.run_id<>%s AND e.status IN ('pending','dirty')", (own_run,))
-    for row in rows:
-        params = json.loads(row['params'])
-        if params.get('stage') != 'enrich':
-            continue
-        # Rebuild from canonical records instead of relying on another host's
-        # absolute staging path or publishing a stale bibliographic snapshot.
-        service.store.execute("UPDATE exports SET status='dirty',error=NULL "
-                              "WHERE run_id=%s AND status='pending'", (row['run_id'],))
-        service.store.db.commit()
-        service.flush_exports(row['run_id'])
+    state = getattr(service, '_reconcile_state', None)
+    if state is None or state.get('own_run') != own_run:
+        state = {'own_run': own_run, 'checked_at': None, 'has_active': False, 'clean_inactive': set()}
+        service._reconcile_state = state
+    now = time.monotonic()
+    if (not force and state['checked_at'] is not None
+            and not state['has_active'] and now - state['checked_at'] < interval):
+        return 0
+    candidates = service.store.execute(
+        "SELECT id,status,params FROM runs WHERE id<>%s AND status<>'completed'",
+        (own_run,),
+    )
+    active_statuses = {'queued', 'running', 'collecting'}
+    enrich_runs = [
+        row for row in candidates
+        if json.loads(row['params']).get('stage') == 'enrich'
+    ]
+    active_ids = [row['id'] for row in enrich_runs if row['status'] in active_statuses]
+    inactive_ids = [
+        row['id'] for row in enrich_runs
+        if row['status'] not in active_statuses and (force or row['id'] not in state['clean_inactive'])
+    ]
+    check_ids = active_ids + inactive_ids
+    reconciled = 0
+    if check_ids:
+        placeholders = ','.join(['%s'] * len(check_ids))
+        dirty = service.store.execute(
+            'SELECT DISTINCT run_id FROM exports '
+            f"WHERE run_id IN ({placeholders}) AND status IN ('pending','dirty')",
+            tuple(check_ids),
+        )
+        dirty_ids = {row['run_id'] for row in dirty}
+        for run_id in check_ids:
+            if run_id not in dirty_ids:
+                continue
+            # Rebuild from canonical records instead of relying on another host's
+            # absolute staging path or publishing a stale bibliographic snapshot.
+            service.store.execute("UPDATE exports SET status='dirty',error=NULL "
+                                  "WHERE run_id=%s AND status='pending'", (run_id,))
+            service.store.db.commit()
+            service.flush_exports(run_id)
+            reconciled += 1
+    state['checked_at'] = now
+    state['has_active'] = bool(active_ids)
+    state['clean_inactive'].update(inactive_ids)
+    state['clean_inactive'].difference_update(active_ids)
+    return reconciled
 
 
 def work_metadata(service, run_id):
@@ -87,6 +121,8 @@ def work_metadata(service, run_id):
             store.set_run(run_id, status='running', stats=stats, pid=os.getpid(), error='')
             store.execute("UPDATE tasks SET status='pending' WHERE run_id=%s AND status='running'", (run_id,))
             store.db.commit()
+            service._init_export_state(run_id)
+            service._reconcile_state = None
             service._seed(run_id, params, stats)
             while not stopping[0]:
                 task = store.next_task(run_id, ['catalog'])
@@ -146,7 +182,7 @@ def work_metadata(service, run_id):
                         break
                     try:
                         heartbeat('publishing_' + task['kind'])
-                        reconcile_enrichment(service, run_id)
+                        reconcile_enrichment(service, run_id, force=False)
                         service.flush_exports(run_id)
                         if task['kind'] == 'catalog':
                             service._catalog(run_id, task['payload'], records=value['records'])
@@ -194,6 +230,8 @@ def work_metadata(service, run_id):
                       error=type(error).__name__ + ': metadata update interrupted; retained network checkpoints')
         raise
     finally:
+        service._exports_tracked_run = None
+        service._reconcile_state = None
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         if hasattr(service.provider, 'session'):

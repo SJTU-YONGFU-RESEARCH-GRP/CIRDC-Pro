@@ -233,9 +233,14 @@ def build(store, job_id):
                     doc = json.loads(row['document'])
                     _upsert_index_row(db, row['id'], doc, row['content_hash'], bool(row['deleted']))
             with store.transaction():
-                for row in rows:
-                    store.query('UPDATE papers SET index_dirty=0 WHERE id=%s AND content_hash=%s',
-                                (row['id'], row['content_hash']))
+                for offset in range(0, len(rows), 500):
+                    chunk = rows[offset:offset + 500]
+                    pairs = ','.join(['(%s,%s)'] * len(chunk))
+                    params = tuple(val for row in chunk for val in (row['id'], row['content_hash']))
+                    store.query(
+                        f'UPDATE papers SET index_dirty=0 WHERE (id,content_hash) IN ({pairs})',
+                        params,
+                    )
                 store.checkpoint(job_id, {'last_id': rows[-1]['id']}, len(rows))
             time.sleep(float(store.config.get('batch_sleep', 0.02)))
         db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
